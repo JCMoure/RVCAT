@@ -76,10 +76,19 @@ class CacheTraceTest(unittest.TestCase):
         self.assertTrue(t["truncated"])
         self.assertEqual(t["totals"]["accesses"], 128)
 
-    def test_prefetches_and_other_instructions_are_ignored(self):
+    def test_prefetches_are_accesses_that_bring_the_block_but_never_make_it_dirty(self):
+        # prefetch V[i+8] (the next block of V) before the LOADs: only the first block of V misses on a LOAD
         prog = base()
-        prog["instruction_list"].insert(0, I("MEM", "PREFETCH", "word", "", "i", "V", stride=1, lanes=1))
-        self.assertEqual(trace(prog, 64)["totals"]["accesses"], 128)
+        prog["instruction_list"].insert(0, I("MEM", "PREFETCH", "word", "", "i", "V", const="8", stride=1, lanes=1))
+        t = trace(prog, 64)
+        self.assertEqual(t["totals"]["accesses"], 192)
+        per = t["totals"]["per_instruction"]
+        self.assertEqual(per["1"]["cold"] + per["1"]["capacity"], 1)          # the LOAD of V
+        self.assertEqual([s["oper"] for s in t["steps"][:3]], ["PREFETCH", "LOAD", "LOAD"])
+        self.assertTrue(all(not s["dirty"] for s in t["steps"]))
+
+    def test_other_instructions_are_ignored(self):
+        self.assertEqual(trace(base(), 64)["totals"]["accesses"], 128)
 
     def test_no_cache(self):
         with self.assertRaises(ValueError):

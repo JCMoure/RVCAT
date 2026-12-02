@@ -620,12 +620,13 @@ class Program:
         return inst.addr + elem * dataSize
 
     def get_cache_trace(self, programJSON, N: int, nBlocks: int, blkSize: int, max_steps: int = 4096) -> str:
-        # The accesses of the program to the cache in a sequential execution, without time: the LOADs
-        # and STOREs in program order (call, iteration, instruction; the block after each call once
-        # per call), with the addresses of the simulator and the same outcomes of the conditional
-        # branches. The other instructions and the PREFETCHes are ignored. The cache has nBlocks lines
-        # of blkSize bytes, fully associative with LRU replacement; a STORE that misses brings its
-        # block (write-allocate) and makes it dirty. Each access touches one block or more (a vector
+        # The accesses of the program to the cache in a sequential execution, without time: the LOADs,
+        # STOREs and PREFETCHes (software) in program order (call, iteration, instruction; the block
+        # after each call once per call), with the addresses of the simulator and the same outcomes of
+        # the conditional branches. The other instructions and the hardware prefetcher are ignored. The
+        # cache has nBlocks lines of blkSize bytes, fully associative with LRU replacement; a STORE
+        # that misses brings its block (write-allocate) and makes it dirty; a PREFETCH brings its block
+        # as a LOAD does (it is counted as an access, with its result, but it never makes it dirty). Each access touches one block or more (a vector
         # access that crosses a block boundary: one step per block).
         #   arrays:   [{name, base, elem_size, bytes}]
         #   steps:    [{rep, k, index, oper, array, elem, addr, block, result, line, victim, dirty}]
@@ -710,7 +711,7 @@ class Program:
                                   "line": line, "victim": None if victim is None else int(victim), "dirty": wb})
 
         def is_access(inst):
-            return inst.type in ("MEM", "VMEM") and inst.oper in ("LOAD", "STORE") and inst.source2 in prog.arrays
+            return inst.type in ("MEM", "VMEM") and inst.oper in ("LOAD", "STORE", "PREFETCH") and inst.source2 in prog.arrays
 
         for r in range(reps):
             for k in range(iterations):
