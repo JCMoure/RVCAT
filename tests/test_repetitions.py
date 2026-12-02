@@ -141,6 +141,16 @@ class EpilogueTest(unittest.TestCase):
         self.assertEqual(one['branch']['exit_mispredictions'], 1)
 
 
+    def test_the_branch_of_an_outer_loop_after_the_block_is_mispredicted_at_the_end(self):
+        # after each call: the store, j = 0, i = i + 1, c = i != N, if c go back (the outer loop)
+        outer = EPILOGUE + [I('j = 0', 'INT', 'ARITH', 'word', 'j', const='0'), I('i = i + 1', 'INT', 'ARITH', 'word', 'i', 'i', const='1'),
+                            I('c = i != N', 'INT', 'ARITH', 'word', 'c', 'i', 'N'), I('if c go back', 'BRANCH', '', '', '', 'c', ports=BR)]
+        r = results(N=100, rep=3, epilogue=outer, nBlocks=0)
+        # the exit of the inner loop in each call, and the outer branch in the last call only
+        self.assertEqual(r['branch']['exit_mispredictions'], 4)
+        self.assertEqual(r['total_instructions'], 3 * (50 * 7 + 5))
+
+
 class ProgressTest(unittest.TestCase):
 
     def test_the_simulation_reports_its_progress(self):

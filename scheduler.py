@@ -1138,7 +1138,21 @@ class Scheduler:
                             self.blocked_by = d
                         continue
             elif s >= self.num_instr:          # the block after a call
-                nxt = (k, s + 1) if s + 1 < self.num_instr + self.n_epi else self._next_call(k)
+                last = s + 1 >= self.num_instr + self.n_epi
+                nxt = (k, s + 1) if not last else self._next_call(k)
+                if last and not wrong and instr.type == "BRANCH" and k == self.iterations - 1:
+                    # the block ends with the branch of an outer loop (one call per iteration of it):
+                    # it jumps back after every call but the last one, where it is mispredicted
+                    inst.mispredicted = True
+                    inst.checkpoint   = dict(self.rename)
+                    self.mispredictions += 1
+                    self.exit_mispredictions += 1
+                    self.cursor = nxt
+                    if self.speculation == "wrong-path":
+                        self.wrong_cursor = (k + 1, 0)
+                    else:
+                        self.blocked_by = d
+                    continue
             else:
                 nxt = (k, s + 1)
             if wrong:
