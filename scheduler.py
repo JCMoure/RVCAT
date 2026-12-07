@@ -129,7 +129,15 @@ class Scheduler:
                     InstrState.WAIT_RETURN_QUEUE,
                 ):
                     request_state = self.cache.get_request_state(dynamic_idx)
-                    if request_state == "returned":
+                    if request_state == "cancelled":
+                        # a PREFETCH cancelled (a LOAD or a STORE missed while it waited for a fill
+                        # buffer): it is done without writing (no W), and it waits to retire
+                        self.cache.consume_completion(dynamic_idx)
+                        instr.state = InstrState.WRITE_BACK
+                        self._wake(instr)
+                        instr.substate = InstrState.WAIT_RETIRE
+                        instr.pf_cancelled = True
+                    elif request_state == "returned":
                         self.cache.consume_completion(dynamic_idx)
                         instr.state = InstrState.WRITE_BACK
                         self._wake(instr)
@@ -626,6 +634,13 @@ class Scheduler:
                                 instr.memAddr // self.blkSize
                             ) * self.blkSize,
                             "buffer_state": self.cache.get_request_state(instr.d_idx),
+                        })
+                    elif instr.pf_cancelled is True:
+                        instr.pf_cancelled = "recorded"
+                        self.wait_details.append({
+                            "cycle": self.cycles - 1,
+                            "instruction_index": instr.d_idx,
+                            "reason": "prefetch-cancelled",
                         })
                     elif instr.substate == InstrState.WAIT_RETURN_QUEUE:
                         self.wait_details.append({
@@ -1351,6 +1366,10 @@ class Scheduler:
                 elif reason is not None:
                     self.wait_details.append({"cycle": self.cycles - 1, "instruction_index": instr.d_idx,
                                               "reason": reason})
+                elif instr.pf_cancelled is True:
+                    instr.pf_cancelled = "recorded"
+                    self.wait_details.append({"cycle": self.cycles - 1, "instruction_index": instr.d_idx,
+                                              "reason": "prefetch-cancelled"})
                 elif instr.state in (InstrState.LOAD, InstrState.STORE) and self.cache is not None:
                     self.wait_details.append({
                         "cycle": self.cycles - 1, "instruction_index": instr.d_idx,

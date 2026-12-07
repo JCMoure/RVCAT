@@ -65,7 +65,7 @@ class Cache:
     self.prefetch_dropped = set()           # blocks whose prefetch was dropped (and never issued later)
     # software prefetches (PREFETCH instructions): executed, requests sent to MM (issued), and of
     # those, used in time (useful) and late; not used = issued - useful - late
-    self.sw_prefetch_stats = {"executed": 0, "issued": 0, "useful": 0, "late": 0}
+    self.sw_prefetch_stats = {"executed": 0, "issued": 0, "useful": 0, "late": 0, "cancelled": 0}
 
     for line in range(self.CACHE_SIZE):
       self.LRU[line] = line
@@ -200,7 +200,7 @@ class Cache:
     request = self.instruction_requests.get(instruction_index)
     if request is None:
       return None
-    if request["state"] in ("return_queue", "returned"):
+    if request["state"] in ("return_queue", "returned", "cancelled"):
       return request["state"]
     block = request["block"]
     if block in self.mshrs:
@@ -226,13 +226,16 @@ class Cache:
     request = self.instruction_requests.get(instruction_index)
     if request is None:
       return
-    if request["state"] == "returned":
+    if request["state"] in ("returned", "cancelled"):
       self.consume_completion(instruction_index)
     else:
       request["orphan"] = True
 
   def consume_completion(self, instruction_index):
     request = self.instruction_requests.get(instruction_index)
+    if request is not None and request["state"] == "cancelled":     # a cancelled PREFETCH
+      self.instruction_requests.pop(instruction_index)
+      return True
     if request is None or request["state"] != "returned":
       return False
     self.instruction_requests.pop(instruction_index)
@@ -287,7 +290,32 @@ class Cache:
       self.prefetch_stats["dropped"] = len(self.prefetch_dropped)
       self._admit(entry, line, cycle, writebacks)
 
+  @staticmethod
+  def _sw_prefetch_only(entry):
+    # a miss of software prefetches only (no LOAD or STORE waits for its block)
+    return entry.get("prefetch") == "sw" and all(w["access_type"] == 4 for w in entry["waiters"])
+
   def _admit_pending_misses(self, cycle, writebacks):
+    # The misses of the LOADs and STOREs have priority over the software prefetches: they are
+    # admitted first, and a PREFETCH that has already waited for a fill buffer is cancelled while a
+    # LOAD or a STORE misses (it is done: it retires without requesting its block)
+    if any(not self._sw_prefetch_only(e) for e in self.pending_misses):
+      for entry in [e for e in self.pending_misses if self._sw_prefetch_only(e) and e.get("waited")]:
+        self.pending_misses.remove(entry)
+        for waiter in entry["waiters"]:
+          index = waiter["instruction_index"]
+          request = self.instruction_requests.get(index)
+          if request is not None and request.get("orphan"):     # squashed: nobody consumes it
+            self.instruction_requests.pop(index)
+          elif request is not None:
+            request["state"] = "cancelled"
+          self.sw_prefetch_stats["cancelled"] += 1
+    self.pending_misses.sort(key=self._sw_prefetch_only)      # (stable: in order of detection)
+    self._admit_in_order(cycle, writebacks)
+    for entry in self.pending_misses:      # (they wait: a PREFETCH can be cancelled from now on)
+      entry["waited"] = True
+
+  def _admit_in_order(self, cycle, writebacks):
     while self.pending_misses and len(self.fill_buffer_slots) < self.FILL_BUFFER_COUNT:
       entry = self.pending_misses[0]
       line = self._line_for_miss()

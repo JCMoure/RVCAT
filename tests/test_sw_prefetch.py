@@ -95,6 +95,39 @@ class SoftwarePrefetchTest(unittest.TestCase):
         cache.advance(0)
         self.assertEqual(cache.get_request_state(2), "queued_fill")
 
+    def test_a_waiting_prefetch_is_cancelled_when_a_load_misses(self):
+        cache = Cache(4, 32, MissLatency=12, MissIssueTime=1, fill_buffer_count=1)
+        cache.request_access(0, 0, 0, 1)            # the LOAD takes the only fill buffer
+        cache.request_access(4, 64, 0, 2)           # the PREFETCH waits for it
+        cache.advance(1)
+        self.assertEqual(cache.get_request_state(2), "queued_fill")
+        cache.request_access(0, 128, 1, 3)          # another LOAD misses: it has priority
+        cache.advance(2)
+        self.assertEqual(cache.get_request_state(2), "cancelled")
+        self.assertTrue(cache.consume_completion(2))
+        self.assertEqual(cache.sw_prefetch_stats["cancelled"], 1)
+        self.assertFalse(cache.block_requested(64 // 32))
+        self.assertEqual(cache.get_request_state(3), "queued_fill")
+
+    def test_the_misses_of_the_loads_go_before_the_prefetches_of_the_same_cycle(self):
+        cache = Cache(4, 32, MissLatency=12, MissIssueTime=1, fill_buffer_count=1)
+        cache.request_access(4, 64, 0, 1)           # the PREFETCH is detected first
+        cache.request_access(0, 128, 0, 2)          # a LOAD misses in the same cycle
+        cache.advance(1)
+        self.assertEqual(cache.get_request_state(1), "queued_fill")    # not cancelled yet
+        self.assertIn(cache.get_request_state(2), ("waiting_mm", "queued", "reading"))
+
+    def test_the_timeline_shows_a_cancelled_prefetch_without_w(self):
+        p = search_process(ahead=2, nFillBuffers=1, rep=1, N=10)
+        self.assertGreater(run(ahead=2, nFillBuffers=1, rep=1, N=10)["sw_prefetch"]["cancelled"], 0)
+        t = json.loads(Scheduler().get_timeline(p, 10))
+        cancelled = [d for d in t["wait_details"] if d["reason"] == "prefetch-cancelled"]
+        self.assertTrue(cancelled)
+        for d in cancelled:     # [iteration, instruction, ..., dispatch cycle, states, ...]: no W
+            row = t["instructions"][d["instruction_index"]]
+            self.assertNotIn("W", row[4])
+            self.assertEqual(row[4][d["cycle"] - row[2]], "-")
+
     def test_a_prefetch_of_a_block_in_the_cache_or_on_the_way_does_nothing(self):
         cache = Cache(4, 32, MissLatency=12, MissIssueTime=1, fill_buffer_count=2)
         cache.request_access(0, 0, 0, 1)

@@ -57,6 +57,7 @@ class InstrInstance:
         self.waiters  = None    # instructions waiting for the result of this one (they are woken up)
         self.recheck  = True    # some producer finished: check the producers again
         self.squashed_cycle = None
+        self.pf_cancelled = False   # a PREFETCH cancelled (True: in the cycle it happens, for the timeline)
 
 def __repr__(self) -> str:
         return f"{self.d_idx}: <{self.s_idx}, {self.cycle}>"
