@@ -37,6 +37,7 @@ class Cache:
     self.LOADING = [False] * cache_sz
     self.READY_CYCLE = [None] * cache_sz
     self.PREFETCHED = [False] * cache_sz      # a block brought by a prefetch, not used yet
+    self.PREFETCHED_BY = [None] * cache_sz    # (the timeline) the PREFETCH instruction that brought it
     self.reset()
 
   def reset(self):
@@ -66,6 +67,10 @@ class Cache:
     # software prefetches (PREFETCH instructions): executed, requests sent to MM (issued), and of
     # those, used in time (useful) and late; not used = issued - useful - late
     self.sw_prefetch_stats = {"executed": 0, "issued": 0, "useful": 0, "late": 0, "cancelled": 0}
+    # (the timeline) each PREFETCH instruction: how it ended (redundant: its block was in the cache or
+    # on the way; cancelled; unused: its request went to MM and no LOAD used the block; useful: a LOAD
+    # hit in it; late: a LOAD waited for its request) and the LOAD that used its block (the first one)
+    self.sw_prefetch_record = {}
 
     for line in range(self.CACHE_SIZE):
       self.LRU[line] = line
@@ -74,6 +79,7 @@ class Cache:
       self.LOADING[line] = False
       self.READY_CYCLE[line] = None
       self.PREFETCHED[line] = False
+      self.PREFETCHED_BY[line] = None
 
   def search(self, block):
     for line in range(self.CACHE_SIZE):
@@ -127,6 +133,7 @@ class Cache:
         if line >= 0 and not self.LOADING[line]:
           self.updateLRU(line)
         self.instruction_requests.pop(instruction_index, None)
+        self.sw_prefetch_record[instruction_index] = {"outcome": "redundant"}
         return "hit"
       self.pending_misses.append({
         "block": block,
@@ -145,7 +152,9 @@ class Cache:
         self.MODIFIED[line] = 1
       if self.PREFETCHED[line] and access_type == 0:   # a block brought in time by a prefetch
         self._prefetch_stats(self.PREFETCHED[line])["useful"] += 1
+        self._prefetch_used(self.PREFETCHED_BY[line], instruction_index, "useful")
         self.PREFETCHED[line] = False
+        self.PREFETCHED_BY[line] = None
       self.instruction_requests.pop(instruction_index, None)
       self.updateLRU(line)
       return "hit"
@@ -159,6 +168,7 @@ class Cache:
       entry = self.mshrs[block]
       if entry.get("prefetch") and not entry["waiters"] and access_type == 0:
         self._prefetch_stats(entry["prefetch"])["late"] += 1   # the block of a prefetch, still on the way
+        self._prefetch_used(entry.get("prefetch_index"), instruction_index, "late")
       entry["waiters"].append(waiter)
       if "request_record" in entry:
         entry["request_record"]["instruction_indices"].append(instruction_index)
@@ -266,6 +276,12 @@ class Cache:
         self._fill_released(request["block"], instruction_index)
     return True
 
+  def _prefetch_used(self, prefetch_index, load_index, outcome):
+    # (the timeline) the LOAD that used the block of a PREFETCH instruction
+    record = self.sw_prefetch_record.get(prefetch_index)
+    if record is not None:
+      record.update({"outcome": outcome, "load": load_index})
+
   def _prefetch_stats(self, source):
     # the statistics of a prefetch: "sw" (a PREFETCH instruction) or the hardware prefetcher
     return self.sw_prefetch_stats if source == "sw" else self.prefetch_stats
@@ -332,6 +348,7 @@ class Cache:
       elif request is not None:
         request["state"] = "cancelled"
       self.sw_prefetch_stats["cancelled"] += 1
+      self.sw_prefetch_record[index] = {"outcome": "cancelled"}
 
   def _admit_pending_misses(self, cycle, writebacks):
     # The misses of the LOADs and STOREs have priority over the software prefetches: they are
@@ -403,6 +420,7 @@ class Cache:
       self.VALID[line] = 1
       self.MODIFIED[line] = 0
       self.PREFETCHED[line] = False
+      self.PREFETCHED_BY[line] = None
       self.LOADING[line] = True
       self.READY_CYCLE[line] = None
       self.updateLRU(line)
@@ -411,6 +429,7 @@ class Cache:
         self.sw_prefetch_stats["issued"] += 1
         for waiter in [w for w in entry["waiters"] if w["access_type"] == 4]:
           entry["waiters"].remove(waiter)
+          self.sw_prefetch_record[waiter["instruction_index"]] = {"outcome": "unused"}
           request = self.instruction_requests.get(waiter["instruction_index"])
           if request is not None and request.get("orphan"):     # squashed: nobody consumes it
             self.instruction_requests.pop(waiter["instruction_index"])
@@ -486,6 +505,7 @@ class Cache:
         self._fill_released(entry["block"], None)
         if entry.get("prefetch"):                   # a prefetch: its block waits to be used
           self.PREFETCHED[line] = entry["prefetch"]   # True (hardware) or "sw"
+          self.PREFETCHED_BY[line] = entry.get("prefetch_index")
       self.mshrs.pop(entry["block"])
 
     if cycle != self.last_return_cycle:
@@ -553,6 +573,11 @@ class Cache:
           request["state"] = entry["state"]
 
     return writebacks
+
+  def sw_prefetch_timeline(self):
+    # (the timeline) the PREFETCH instructions: [{ index, outcome, load (the LOAD that used the block) }]
+    return [{"index": int(index), **{k: (int(v) if k == "load" else v) for k, v in record.items()}}
+            for index, record in sorted(self.sw_prefetch_record.items())]
 
   def block_requested(self, block):
     # the block is being fetched (or waits for a fill buffer)

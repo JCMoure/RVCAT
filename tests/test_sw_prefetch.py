@@ -88,6 +88,22 @@ class SoftwarePrefetchTest(unittest.TestCase):
         self.assertEqual(cache.sw_prefetch_stats["useful"], 1)
         self.assertEqual(cache.prefetch_stats["useful"], 0)
 
+    def test_the_timeline_records_what_each_prefetch_did_and_the_load_that_used_its_block(self):
+        cache = Cache(4, 32, MissLatency=12, MissIssueTime=1, fill_buffer_count=2)
+        cache.request_access(4, 64, 0, 7)           # in time: the LOAD 8 hits in its block
+        cache.request_access(4, 128, 0, 9)          # late: the LOAD 10 waits for its request
+        for cycle in range(0, 3):
+            cache.advance(cycle)
+        self.assertEqual(cache.request_access(0, 128, 3, 10), "secondary")
+        for cycle in range(3, 20):
+            cache.advance(cycle)
+        self.assertEqual(cache.request_access(0, 64, 20, 8), "hit")
+        cache.request_access(4, 64, 21, 11)         # redundant: its block is in the cache
+        self.assertEqual(cache.sw_prefetch_timeline(), [
+            {"index": 7, "outcome": "useful", "load": 8},
+            {"index": 9, "outcome": "late", "load": 10},
+            {"index": 11, "outcome": "redundant"}])
+
     def test_a_prefetch_waits_for_a_fill_buffer(self):
         cache = Cache(4, 32, MissLatency=12, MissIssueTime=1, fill_buffer_count=1)
         cache.request_access(0, 0, 0, 1)

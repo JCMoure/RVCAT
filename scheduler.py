@@ -826,6 +826,9 @@ class Scheduler:
                 "snapshots": self.sb_snapshots,
             }
 
+        # the PREFETCH instructions: how each one ended, and the LOAD that used its block
+        if self.cache is not None and self.cache.sw_prefetch_record:
+            timelineJson["sw_prefetch"] = self.cache.sw_prefetch_timeline()
         timelineJson["dispatch_stalls"] = self.dispatch_stalls or []
         self.dispatch_stalls = None
         return json.dumps(timelineJson)
@@ -1522,6 +1525,9 @@ class Scheduler:
                                                                "snapshots": self.write_buffer_snapshots}
             timelineJson["resource_usage"]["store_buffer"] = {"capacity": self.nStoreBuffers,
                                                               "snapshots": self.sb_snapshots}
+        # the PREFETCH instructions: how each one ended, and the LOAD that used its block
+        if self.cache is not None and self.cache.sw_prefetch_record:
+            timelineJson["sw_prefetch"] = self.cache.sw_prefetch_timeline()
         timelineJson["dispatch_stalls"] = self.dispatch_stalls or []
         self.dispatch_stalls = None
         return json.dumps(timelineJson)
