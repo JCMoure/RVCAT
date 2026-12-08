@@ -129,19 +129,8 @@ class Scheduler:
                     InstrState.WAIT_RETURN_QUEUE,
                 ):
                     request_state = self.cache.get_request_state(dynamic_idx)
-                    if request_state == "cancelled":
-                        # a PREFETCH cancelled (a LOAD or a STORE missed while it waited for a fill
-                        # buffer): it is done without writing (no W), and it waits to retire
-                        self.cache.consume_completion(dynamic_idx)
-                        instr.state = InstrState.WRITE_BACK
-                        self._wake(instr)
-                        instr.substate = InstrState.WAIT_RETIRE
-                        instr.pf_cancelled = True
-                    elif request_state == "returned":
-                        self.cache.consume_completion(dynamic_idx)
-                        instr.state = InstrState.WRITE_BACK
-                        self._wake(instr)
-                        instr.substate = InstrState.NONE
+                    if request_state in ("cancelled", "returned"):
+                        self._memory_done(instr, request_state)
                     elif request_state == "return_queue":
                         instr.substate = InstrState.WAIT_RETURN_QUEUE
                         instr.exec_lat += 1
@@ -323,9 +312,28 @@ class Scheduler:
         if self.cache is not None:
             self._drain_store_buffer(WriteMisses)
             MMupdates.extend(self.cache.advance(self.cycles))
+            # a PREFETCH is done in the cycle in which its request gets a fill buffer (W in this
+            # cycle, also the cycle of its miss) or is cancelled (- in this cycle)
+            for instr in window:
+                if instr.memory == 3 and instr.state == InstrState.LOAD and                         instr.substate == InstrState.WAIT_MM_REQUEST:
+                    request_state = self.cache.get_request_state(instr.d_idx)
+                    if request_state in ("cancelled", "returned"):
+                        self._memory_done(instr, request_state)
 
         retires = self.retrWidth - rw
         return retires, used_ports, ReadMisses, SecondMisses, WriteMisses, MMupdates
+
+    def _memory_done(self, instr, request_state):
+        self.cache.consume_completion(instr.d_idx)
+        instr.state = InstrState.WRITE_BACK
+        self._wake(instr)
+        if request_state == "cancelled":
+            # a PREFETCH cancelled (a LOAD or a STORE missed while it waited for a fill buffer): it
+            # is done without writing (no W), and it waits to retire
+            instr.substate = InstrState.WAIT_RETIRE
+            instr.pf_cancelled = True
+        else:
+            instr.substate = InstrState.NONE
 
     def _store_width(self):
         # Stores written into the cache in one cycle: as many as the ports that execute stores (the

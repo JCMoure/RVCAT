@@ -210,7 +210,9 @@ class Cache:
       (miss for miss in self.pending_misses if miss["block"] == block),
       None,
     )
-    if entry is None or len(self.fill_buffer_slots) >= self.FILL_BUFFER_COUNT:
+    # (the misses are admitted in order: one behind another one that waits also waits for a fill
+    # buffer, since a fill buffer that is freed goes to the oldest one)
+    if entry is None or len(self.fill_buffer_slots) >= self.FILL_BUFFER_COUNT or             entry is not self.pending_misses[0]:
       return "queued_fill"
     line = self._line_for_miss()
     if line is None:
@@ -297,10 +299,12 @@ class Cache:
 
   def _admit_pending_misses(self, cycle, writebacks):
     # The misses of the LOADs and STOREs have priority over the software prefetches: they are
-    # admitted first, and a PREFETCH that has already waited for a fill buffer is cancelled while a
-    # LOAD or a STORE misses (it is done: it retires without requesting its block)
+    # admitted first, and a PREFETCH that cannot be admitted while a LOAD or a STORE waits to be
+    # admitted is cancelled (it is done: it retires without requesting its block)
+    self.pending_misses.sort(key=self._sw_prefetch_only)      # (stable: in order of detection)
+    self._admit_in_order(cycle, writebacks)
     if any(not self._sw_prefetch_only(e) for e in self.pending_misses):
-      for entry in [e for e in self.pending_misses if self._sw_prefetch_only(e) and e.get("waited")]:
+      for entry in [e for e in self.pending_misses if self._sw_prefetch_only(e)]:
         self.pending_misses.remove(entry)
         for waiter in entry["waiters"]:
           index = waiter["instruction_index"]
@@ -310,10 +314,6 @@ class Cache:
           elif request is not None:
             request["state"] = "cancelled"
           self.sw_prefetch_stats["cancelled"] += 1
-    self.pending_misses.sort(key=self._sw_prefetch_only)      # (stable: in order of detection)
-    self._admit_in_order(cycle, writebacks)
-    for entry in self.pending_misses:      # (they wait: a PREFETCH can be cancelled from now on)
-      entry["waited"] = True
 
   def _admit_in_order(self, cycle, writebacks):
     while self.pending_misses and len(self.fill_buffer_slots) < self.FILL_BUFFER_COUNT:
