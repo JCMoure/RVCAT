@@ -30,14 +30,16 @@ class PendingMissesTest(unittest.TestCase):
         self.assertEqual(cache.request_access(0, 68, 0, 3), "merged")
         self.assertEqual(cache.get_request_state(3), "queued_fill")
 
-    def test_the_misses_are_admitted_by_age(self):
+    def test_the_misses_are_admitted_loads_first_by_age(self):
         cache = Cache(4, 32, MissLatency=12, MissIssueTime=1, fill_buffer_count=1)
         cache.request_access(0, 0, 0, 1)            # it takes the only fill buffer
         cache.advance(0)
-        cache.request_access(0, 64, 0, 9)           # a younger LOAD misses first
-        cache.request_access(3, 128, 0, 5)          # then an older STORE (of the store buffer)
+        cache.request_access(3, 128, 0, 5)          # a STORE of the store buffer misses first
+        cache.request_access(0, 64, 0, 9)           # then a younger LOAD
+        cache.request_access(0, 256, 0, 7)          # and an older one
         cache.request_access(4, 192, 0, 2)          # and a PREFETCH: after all of them
-        self.assertEqual([e["block"] for e in cache.pending_misses], [4, 2, 6])
+        # the LOADs first, by age; then the stores of the store buffer; then the prefetches
+        self.assertEqual([e["block"] for e in cache.pending_misses], [8, 2, 4, 6])
 
     def test_the_timeline_shows_2_when_the_block_gets_its_fill_buffer(self):
         p = {"Nloop": 6, "ROBsize": 64, "dispatch": 4, "retire": 4, "sched": "optimal", "rep": 1,

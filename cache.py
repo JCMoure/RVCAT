@@ -310,13 +310,16 @@ class Cache:
     return entry.get("prefetch") == "sw" and all(w["access_type"] == 4 for w in entry["waiters"])
 
   def _sort_pending(self):
-    # The order of admission of the misses: first the ones of the LOADs and the STOREs, by the age
-    # of their oldest instruction (not by the order in which they were detected); then the software
-    # prefetches. (A real processor keeps the LOADs that find no fill buffer in its load queue and
-    # issues them again: RVCAT simplifies it with this queue, ordered by age.)
+    # The order of admission of the misses: first the ones of the LOADs (and of the STOREs that
+    # wait for their block, without a store buffer), by the age of their oldest instruction (not by
+    # the order in which they were detected); then the ones of the stores of the store buffer (they
+    # have retired: nothing waits for them), by age; then the software prefetches. (A real processor
+    # keeps the LOADs that find no fill buffer in its load queue and issues them again: RVCAT
+    # simplifies it with this queue.)
     def key(entry):
-      demand = [w["instruction_index"] for w in entry["waiters"] if w["access_type"] != 4]
-      return (0, min(demand)) if demand else (1, 0)
+      loads = [w["instruction_index"] for w in entry["waiters"] if w["access_type"] in (0, 1, 2)]
+      stores = [w["instruction_index"] for w in entry["waiters"] if w["access_type"] == 3]
+      return (0, min(loads)) if loads else (1, min(stores)) if stores else (2, 0)
     self.pending_misses.sort(key=key)        # (stable: the prefetches in order of detection)
 
   def _cancel_prefetch_waiters(self, entry):
