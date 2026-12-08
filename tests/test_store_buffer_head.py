@@ -33,7 +33,9 @@ class StoreBufferHeadTest(unittest.TestCase):
 
     def test_the_snapshots_give_what_the_oldest_store_waits_for(self):
         for dynamic in (False, True):
-            t = json.loads(_scheduler.get_timeline(process(forceDynamic=dynamic), nret=100))
+            # (blocks of 4 bytes: each STORE misses; the misses are admitted by age, so the oldest
+            # store waits only while a fill buffer is busy)
+            t = json.loads(_scheduler.get_timeline(process(forceDynamic=dynamic, blkSize=4), nret=100))
             snaps = t['resource_usage']['store_buffer']['snapshots']
             states = {s['head_state'] for s in snaps}
             self.assertIn('queued_fill', states)          # no free fill buffer

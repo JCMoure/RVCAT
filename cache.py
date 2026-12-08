@@ -171,15 +171,26 @@ class Cache:
 
     for entry in self.pending_misses:
       if entry["block"] == block:
-        if entry.get("prefetch") and access_type == 0 and \
-                not any(w["access_type"] != 4 for w in entry["waiters"]):
-          self._prefetch_stats(entry["prefetch"])["late"] += 1   # a software prefetch still waiting
-        entry["waiters"].append(waiter)
         self.instruction_requests[instruction_index] = {
           "state": "queued",
           "block": block,
           "access_type": access_type,
         }
+        if self._sw_prefetch_only(entry):
+          # the block of software prefetches that wait for a fill buffer: the LOAD or the STORE takes
+          # the request (a primary miss, with its priority), and the prefetches are cancelled
+          self._cancel_prefetch_waiters(entry)
+          for key in ("prefetch", "prefetch_index"):
+            entry.pop(key, None)
+          entry["operation"] = "read" if access_type == 0 else "read_for_write"
+          entry["requested_cycle"] = current_cycle
+          entry["waiters"].append(waiter)
+          self._sort_pending()
+          return "miss"
+        entry["waiters"].append(waiter)
+        # (a secondary miss to a block that waits to be admitted: it gets the fill buffer with it)
+        self.instruction_requests[instruction_index]["merged"] = True
+        self._sort_pending()
         return "merged"
 
     self.pending_misses.append({
@@ -189,6 +200,7 @@ class Cache:
       "waiters": [waiter],
       "requested_cycle": current_cycle,
     })
+    self._sort_pending()
     self.instruction_requests[instruction_index] = {
       "state": "queued",
       "block": block,
@@ -297,23 +309,37 @@ class Cache:
     # a miss of software prefetches only (no LOAD or STORE waits for its block)
     return entry.get("prefetch") == "sw" and all(w["access_type"] == 4 for w in entry["waiters"])
 
+  def _sort_pending(self):
+    # The order of admission of the misses: first the ones of the LOADs and the STOREs, by the age
+    # of their oldest instruction (not by the order in which they were detected); then the software
+    # prefetches. (A real processor keeps the LOADs that find no fill buffer in its load queue and
+    # issues them again: RVCAT simplifies it with this queue, ordered by age.)
+    def key(entry):
+      demand = [w["instruction_index"] for w in entry["waiters"] if w["access_type"] != 4]
+      return (0, min(demand)) if demand else (1, 0)
+    self.pending_misses.sort(key=key)        # (stable: the prefetches in order of detection)
+
+  def _cancel_prefetch_waiters(self, entry):
+    for waiter in [w for w in entry["waiters"] if w["access_type"] == 4]:
+      entry["waiters"].remove(waiter)
+      index = waiter["instruction_index"]
+      request = self.instruction_requests.get(index)
+      if request is not None and request.get("orphan"):     # squashed: nobody consumes it
+        self.instruction_requests.pop(index)
+      elif request is not None:
+        request["state"] = "cancelled"
+      self.sw_prefetch_stats["cancelled"] += 1
+
   def _admit_pending_misses(self, cycle, writebacks):
     # The misses of the LOADs and STOREs have priority over the software prefetches: they are
     # admitted first, and a PREFETCH that cannot be admitted while a LOAD or a STORE waits to be
     # admitted is cancelled (it is done: it retires without requesting its block)
-    self.pending_misses.sort(key=self._sw_prefetch_only)      # (stable: in order of detection)
+    self._sort_pending()
     self._admit_in_order(cycle, writebacks)
     if any(not self._sw_prefetch_only(e) for e in self.pending_misses):
       for entry in [e for e in self.pending_misses if self._sw_prefetch_only(e)]:
         self.pending_misses.remove(entry)
-        for waiter in entry["waiters"]:
-          index = waiter["instruction_index"]
-          request = self.instruction_requests.get(index)
-          if request is not None and request.get("orphan"):     # squashed: nobody consumes it
-            self.instruction_requests.pop(index)
-          elif request is not None:
-            request["state"] = "cancelled"
-          self.sw_prefetch_stats["cancelled"] += 1
+        self._cancel_prefetch_waiters(entry)
 
   def _admit_in_order(self, cycle, writebacks):
     while self.pending_misses and len(self.fill_buffer_slots) < self.FILL_BUFFER_COUNT:

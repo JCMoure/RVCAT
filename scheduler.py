@@ -32,6 +32,7 @@ MAX_REP_INSTRUCTIONS = 200000
 # states of an instruction that has its result (its consumers can execute)
 DONE = (InstrState.WRITE_BACK, InstrState.RETIRE)
 NONE_OR_DATA = (InstrState.NONE, InstrState.WAIT_DATA)
+QUEUED = ("queued_fill", "queued_line", "queued_write")   # a miss that waits to be admitted
 
 class Scheduler:
 
@@ -134,19 +135,8 @@ class Scheduler:
                     elif request_state == "return_queue":
                         instr.substate = InstrState.WAIT_RETURN_QUEUE
                         instr.exec_lat += 1
-                    elif request_state in (
-                        "queued_fill",
-                        "queued_line",
-                        "queued_write",
-                        "waiting_mm",
-                    ):
-                        instr.substate = InstrState.WAIT_MM_REQUEST
-                        instr.exec_lat += 1
-                    elif request_state == "waiting_writeback":
-                        instr.substate = InstrState.WAIT_MM_READY
-                        instr.exec_lat += 1
                     else:
-                        instr.substate = InstrState.WAIT_DATA_READY
+                        instr.substate = self._cache_wait(instr, request_state)
                         instr.exec_lat += 1
                 else:
                     instr.latency -= 1
@@ -182,6 +172,10 @@ class Scheduler:
                             self._wake(instr)
                             instr.substate = InstrState.NONE
                         else:
+                            # a secondary miss: 2 when its block gets a fill buffer (at once, if it
+                            # has it), and then : until the block arrives
+                            instr.miss2 = result in ("merged", "secondary")
+                            instr.shown2 = result == "secondary"
                             instr.substate = (
                                 InstrState.WAIT_CACHE_2ND
                                 if result == "secondary"
@@ -314,14 +308,35 @@ class Scheduler:
             MMupdates.extend(self.cache.advance(self.cycles))
             # a PREFETCH is done in the cycle in which its request gets a fill buffer (W in this
             # cycle, also the cycle of its miss) or is cancelled (- in this cycle)
+            # (and a secondary miss shows 2 in the cycle in which its block gets a fill buffer)
             for instr in window:
-                if instr.memory == 3 and instr.state == InstrState.LOAD and                         instr.substate == InstrState.WAIT_MM_REQUEST:
-                    request_state = self.cache.get_request_state(instr.d_idx)
-                    if request_state in ("cancelled", "returned"):
-                        self._memory_done(instr, request_state)
+                if instr.state not in (InstrState.LOAD, InstrState.STORE) or                         instr.substate != InstrState.WAIT_MM_REQUEST:
+                    continue
+                request_state = self.cache.get_request_state(instr.d_idx)
+                if instr.memory == 3 and request_state in ("cancelled", "returned"):
+                    self._memory_done(instr, request_state)
+                elif instr.miss2 and not instr.shown2 and request_state not in QUEUED:
+                    instr.substate = self._cache_wait(instr, request_state)
 
         retires = self.retrWidth - rw
         return retires, used_ports, ReadMisses, SecondMisses, WriteMisses, MMupdates
+
+    def _cache_wait(self, instr, request_state):
+        # a miss that waits for its block: f (shown by the timeline) while it waits to be admitted;
+        # then a primary miss shows ! while its request waits (MM, a dirty block) and : while the
+        # block comes; a secondary miss shows 2 in the first cycle with a fill buffer, and then :
+        if request_state in QUEUED:
+            return InstrState.WAIT_MM_REQUEST
+        if instr.miss2:
+            if not instr.shown2:
+                instr.shown2 = True
+                return InstrState.WAIT_CACHE_2ND
+            return InstrState.WAIT_DATA_READY
+        if request_state == "waiting_mm":
+            return InstrState.WAIT_MM_REQUEST
+        if request_state == "waiting_writeback":
+            return InstrState.WAIT_MM_READY
+        return InstrState.WAIT_DATA_READY
 
     def _memory_done(self, instr, request_state):
         self.cache.consume_completion(instr.d_idx)
