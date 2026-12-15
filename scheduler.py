@@ -2,6 +2,7 @@ from .window   import Window, InstrState, timeline_char
 from .program  import Process, _program
 from .cache    import Cache
 from .         import exec_graph as ex
+from .         import functional
 import json
 import random
 
@@ -1036,6 +1037,7 @@ class Scheduler:
     # the chains go on across the calls. The accesses to each array advance rep_byte_stride bytes
     # in each repetition.
     def _setup_dynamic(self, process):
+        self.exec = None
         branches = _program.conditional_branches()
         self.reps = process.rep
         self.rep_independent = process.repIndependent
@@ -1043,7 +1045,8 @@ class Scheduler:
         self.rep_misses = []
         self.n_epi = len(_program.epilogue)
         self.exit_mispredictions = 0
-        self.dynamic = bool(branches) or self.reps > 1 or self.n_epi > 0 or process.forceDynamic
+        self.dynamic = bool(branches) or self.reps > 1 or self.n_epi > 0 or process.forceDynamic \
+                       or process.data is not None
         if not self.dynamic:
             return
         # the exit of each call is a mispredicted branch (with repetitions, or a block after the loop)
@@ -1079,6 +1082,27 @@ class Scheduler:
         self.branches_executed = 0
         self.wp = {"dispatched": 0, "executed": 0, "squashed": 0,
                    "reads": 0, "read_misses": 0, "writes": 0, "write_misses": 0}
+        if process.data is not None:
+            self._setup_executable(process)
+
+    # ==============================================================================================
+    # Executable programs (with initial data): the functional execution gives the correct path, with
+    # the address of each access and the outcome of each branch; dispatch follows it. Every branch,
+    # also the one of the loop, is predicted by a 2-bit saturating counter. A mispredicted branch
+    # stops dispatch until it resolves, plus bPenalty cycles (the wrong path comes in a later phase).
+    # ==============================================================================================
+    def _setup_executable(self, process):
+        self.exec = functional.execute(process.program_json(), process.Nloop)
+        self.exec_trace = self.exec.trace
+        self.tpos = 0
+        self.dynamic = True
+        self.reps = 1
+        self.exit_mispredict = False
+        self.iterations = self.iters_rep = max(1, self.exec.iterations)
+        self.speculation = "stall"
+        last = _program.n - 1
+        self.counters = {b: 1 for b in self.skips}
+        self.counters[last] = 3            # the branch of a loop: predicted taken at the start
 
     def _outcome(self, b, k):
         # outcome (taken) of conditional branch b in iteration k
@@ -1088,14 +1112,67 @@ class Scheduler:
         return seq[k]
 
     def _mispredicted(self, b, taken):
-        rate = _program.instruction_list[b].mispredict
+        rate = None if self.exec is not None else _program.instruction_list[b].mispredict
         if rate is not None:
             return self.mrngs[b].random() < rate
         counter = self.counters[b]                  # 2-bit saturating counter
         self.counters[b] = min(3, counter + 1) if taken else max(0, counter - 1)
         return (counter >= 2) != taken
 
+    def _dispatch_executable(self):
+        # dispatch along the trace of the functional execution (the correct path)
+        dw = self.dispWidth
+        stop = None
+        trace = self.exec_trace
+        last = self.num_instr - 1
+        while dw and not self.window.is_full() and not self.dispatch_done:
+            if self.cycles < self.stall_until or self.blocked_by is not None:
+                stop = "branch" if self.blocked_by is None else "branch-wait"
+                break
+            s, k, addr, taken = trace[self.tpos]
+            instr = _program[s]
+            if self._sb_full(instr):
+                self.sb_full_cycles += 1
+                stop = "sb"
+                break
+            mem = 0
+            if instr.type == "MEM" or instr.type == "VMEM":
+                mem = MEMORY_KIND.get(instr.oper, 2)
+                if mem == 2 and self.cache is not None:
+                    self.sb_stores += 1
+            else:
+                addr = -1
+            d = self.next_d
+            self.next_d += 1
+            self.window.push(self.cycles, d, s, mem, addr)
+            inst = self.window.last_pushed()
+            inst.iteration = k
+            inst.wrong     = False
+            inst.deps      = [self.rename[v] for v in self.sources[s] if v in self.rename]
+            self.rows.append(inst)
+            if instr.destin:
+                self.rename[instr.destin] = d
+            dw -= 1
+            self.tpos += 1
+            if self.tpos >= len(trace):
+                self.dispatch_done = True
+            if taken is not None:
+                self.branches_executed += 1
+                if self._mispredicted(s, taken):
+                    inst.mispredicted = True
+                    inst.checkpoint   = dict(self.rename)
+                    self.mispredictions += 1
+                    if s == last and not taken:
+                        self.exit_mispredictions += 1
+                    if not self.dispatch_done:
+                        self.blocked_by = d
+        if self.dispatch_stalls is not None and not self.dispatch_done:
+            self._note_dispatch_stall(stop, dw, self.next_d - 1)
+        self.cycles += 1
+
     def _dispatch_dynamic(self):
+        if self.exec is not None:
+            return self._dispatch_executable()
         dw = self.dispWidth
         stop = None
         while dw and not self.window.is_full():
@@ -1351,6 +1428,8 @@ class Scheduler:
             stats["unused"] = max(0, stats["issued"] - stats["useful"] - stats["late"])
             out["sw_prefetch"] = stats
         out["branch"]         = self._branch_statistics()
+        if self.exec is not None:
+            out["execution"] = self.exec.state_json()
         out["repetitions"]    = self.reps
         out["iterations_per_repetition"] = self.iters_rep
         out["rep_misses"]     = (self.rep_misses + [{"primary": 0, "secondary": 0}] * self.reps)[:self.reps]
@@ -1363,7 +1442,7 @@ class Scheduler:
     def _timeline_dynamic(self, ports, nret):
         # the timeline simulates the iterations of the program (N/S; with repetitions or a block after
         # the loop, _setup_dynamic has set them for all the calls), cut at nret retired instructions
-        if nret is not None and self.reps == 1 and not self.n_epi:
+        if nret is not None and self.reps == 1 and not self.n_epi and self.exec is None:
             self.iterations = self.timeline_iterations
         states        = {}
         port_timeline = {port: [] for port in ports}

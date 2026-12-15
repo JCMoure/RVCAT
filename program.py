@@ -117,6 +117,8 @@ class Process:
         self.forceDynamic = False   # (tests) simulate with the dynamic dispatch even without repetitions or branches
         self.epilogue = []      # instructions executed once after each call of the loop (same format)
         self.instruction_list = []      # list of instructions in the program (in program order)
+        self.data = None        # executable program: its initial data (functional.py)
+        self.declarations = []  # types of the variables (executable program)
         
     def from_json(data: dict):
         process = Process()
@@ -168,7 +170,14 @@ class Process:
                 isinstance(v, bool) or not isinstance(v, int) or v < 0 for v in process.repStrides.values()):
             raise ValueError("repStrides must map array names to integers >= 0.")
         process.instruction_list = data.get("instruction_list", [])
+        process.data             = data.get("data") if isinstance(data.get("data"), dict) else None
+        process.declarations     = data.get("declarations") or []
         return process
+
+    def program_json(self) -> dict:
+        # the program, for the functional execution
+        return {"instruction_list": self.instruction_list, "epilogue": self.epilogue, "rep": self.rep,
+                "declarations": self.declarations, "data": self.data}
 
     def json(self) -> dict:
         return {
@@ -635,6 +644,7 @@ class Program:
         #   totals:   {accesses, hit, cold, capacity, writebacks, per_instruction: {index: {...}}}
         #   truncated: steps beyond max_steps are counted in totals but not listed
         import random
+        from . import functional
         prog = Program()
         prog.instruction_list = [Instruction.from_json(d) for d in programJSON.get("instruction_list", [])]
         prog.n = len(prog.instruction_list)
@@ -643,13 +653,21 @@ class Program:
         reps        = max(1, int(programJSON.get("rep", 1) or 1))
         rep_strides = {a: int(v) for a, v in (programJSON.get("repStrides") or {}).items()}
         S = prog.loop_stride
-        N = max(S, N - N % S)
-        prog.assign_memory_addresses(N, reps, rep_strides)
-        iterations = N // S
+        machine = None
+        if functional.is_executable(programJSON):
+            # an executable program: the accesses of its functional execution (the correct path)
+            machine = functional.execute(programJSON, N)
+            prog.arrays = list(machine.arrays)
+            prog.array_addrs = [[a.base, a.type.size, len(a.values) * a.type.size] for a in machine.arrays.values()]
+            iterations = machine.iterations
+        else:
+            N = max(S, N - N % S)
+            prog.assign_memory_addresses(N, reps, rep_strides)
+            iterations = N // S
         nBlocks, blkSize = int(nBlocks), int(blkSize)
         if nBlocks < 1 or blkSize < 1:
             raise ValueError("The processor has no cache (Blocks = 0).")
-        if reps * iterations * (prog.n + len(prog.epilogue)) > 2_000_000:
+        if machine is None and reps * iterations * (prog.n + len(prog.epilogue)) > 2_000_000:
             raise ValueError("Too many accesses for the cache trace: reduce N or Rep.")
 
         skips = dict(prog.conditional_branches())
@@ -713,7 +731,13 @@ class Program:
         def is_access(inst):
             return inst.type in ("MEM", "VMEM") and inst.oper in ("LOAD", "STORE", "PREFETCH") and inst.source2 in prog.arrays
 
-        for r in range(reps):
+        if machine is not None:
+            for s_, k, addr, _ in machine.trace:
+                inst = prog.instruction_list[s_]
+                if addr >= 0 and is_access(inst):
+                    access(0, k, s_, inst, addr)
+            reps = 1
+        for r in range(reps if machine is None else 0):
             for k in range(iterations):
                 g = r * iterations + k                  # (the outcomes go on across the calls)
                 s = 0
