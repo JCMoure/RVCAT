@@ -52,6 +52,7 @@ class InstrInstance:
         self.deps     = None    # dynamic indices of its producers (renaming at dispatch)
         self.wrong    = False   # dispatched on a wrong (speculative) path
         self.mispredicted = False   # conditional branch whose prediction fails
+        self.prediction = None  # a branch predicted by its 2-bit counter: [counter before it, taken]
         self.checkpoint = None  # renaming table to restore when the misprediction resolves
         self.dep_refs = None    # producers not finished yet (found once, then only checked)
         self.waiters  = None    # instructions waiting for the result of this one (they are woken up)

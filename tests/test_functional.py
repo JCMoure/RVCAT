@@ -172,6 +172,28 @@ class SimulationTest(unittest.TestCase):
         # the same outcomes in both: the sorted data have the same values
         self.assertEqual(rnd['execution']['branches']['3']['taken'], srt['execution']['branches']['3']['taken'])
 
+    def test_the_state_of_the_branch_predictor(self):
+        for kind in ('random', 'sorted'):
+            r = simulate(f1(kind))
+            branches = r['execution']['branches']
+            self.assertEqual(sum(b['mispredicted'] for b in branches.values()), r['branch']['mispredictions'])
+            for s, start in (('3', 1), ('7', 3)):           # the branch of the loop starts at 3
+                b, counter = branches[s], start
+                self.assertEqual(len(b['history']), b['executed'])
+                for digit in map(int, b['history']):
+                    self.assertEqual(digit // 2, counter)
+                    counter = min(3, counter + 1) if digit % 2 else max(0, counter - 1)
+                self.assertEqual(sum(int(d) % 2 for d in b['history']), b['taken'])
+        # the timeline gives the prediction of each branch
+        proc = dict(name='t', Nloop=20, dispatch=4, retire=4, ROBsize=64, sched='optimal', nBlocks=0, bPenalty=10)
+        t = json.loads(_scheduler.get_timeline({**proc, **f1('random')}, nret=60))
+        for row, v in zip(t['instructions'], t['values']):
+            self.assertEqual('prediction' in row[7], row[1] in (3, 7))
+            if 'prediction' in row[7]:
+                counter, taken = row[7]['prediction']
+                self.assertEqual(taken, v['t'])
+                self.assertEqual(row[7]['mispredicted'], (counter >= 2) != taken)
+
     def test_the_cache_sees_the_addresses_of_the_execution(self):
         body = [I('p = NEXT[p]', 'MEM', 'LOAD', 'word', 'p', 'p', 'NEXT', lat=4, ports=LD),
                 I('c = p != 0', 'INT', 'ARITH', 'word', 'c', 'p', const='0'),

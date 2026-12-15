@@ -20,6 +20,7 @@ def _progress_function():
         return None
 
 
+MAX_HISTORY = 1024     # predictions of each branch given to the web (its first executions)
 REPORT_EVERY = 0.2     # seconds between two reports of progress
 
 global _scheduler
@@ -1078,6 +1079,7 @@ class Scheduler:
         self.rngs         = {b: random.Random(1000 + 7919 * b) for b in self.skips}
         self.mrngs        = {b: random.Random(5000 + 104729 * b) for b in self.skips}
         self.counters     = {b: 1 for b in self.skips}
+        self.predictions  = {}      # branch -> [[counter before the prediction, taken], ...]
         self.mispredictions = 0
         self.branches_executed = 0
         self.wp = {"dispatched": 0, "executed": 0, "squashed": 0,
@@ -1111,12 +1113,14 @@ class Scheduler:
             seq.append(self.rngs[b].random() < _program.instruction_list[b].prob)
         return seq[k]
 
-    def _mispredicted(self, b, taken):
+    def _mispredicted(self, b, taken, inst):
         rate = None if self.exec is not None else _program.instruction_list[b].mispredict
         if rate is not None:
             return self.mrngs[b].random() < rate
         counter = self.counters[b]                  # 2-bit saturating counter
         self.counters[b] = min(3, counter + 1) if taken else max(0, counter - 1)
+        inst.prediction = [counter, taken]
+        self.predictions.setdefault(b, []).append(inst.prediction)
         return (counter >= 2) != taken
 
     def _dispatch_executable(self):
@@ -1158,7 +1162,7 @@ class Scheduler:
                 self.dispatch_done = True
             if taken is not None:
                 self.branches_executed += 1
-                if self._mispredicted(s, taken):
+                if self._mispredicted(s, taken, inst):
                     inst.mispredicted = True
                     inst.checkpoint   = dict(self.rename)
                     self.mispredictions += 1
@@ -1226,7 +1230,7 @@ class Scheduler:
                 actual = target if taken else (k, s + 1)
                 if not wrong:
                     self.branches_executed += 1
-                    if self._mispredicted(s, taken):
+                    if self._mispredicted(s, taken, inst):
                         inst.mispredicted = True
                         inst.checkpoint   = dict(self.rename)
                         self.mispredictions += 1
@@ -1325,6 +1329,13 @@ class Scheduler:
             "wrong_path_writes": self.wp["writes"],
             "wrong_path_write_misses": self.wp["write_misses"],
         }
+
+    def _predictor_json(self, b):
+        # the 2-bit counter of a branch: its mispredictions, and its history in program order, a digit
+        # for each execution: 2 x counter before the prediction + (1 if the branch was taken)
+        history = self.predictions.get(b, [])
+        return {"mispredicted": sum((c >= 2) != taken for c, taken in history),
+                "history": "".join(str(2 * c + taken) for c, taken in history[:MAX_HISTORY])}
 
     def _graph_rows(self, rows):
         # rows (dispatched instructions, in order) -> input of ex.build_rows_graph
@@ -1430,6 +1441,8 @@ class Scheduler:
         out["branch"]         = self._branch_statistics()
         if self.exec is not None:
             out["execution"] = self.exec.state_json()
+            for b, branch in out["execution"]["branches"].items():
+                branch.update(self._predictor_json(int(b)))
         out["repetitions"]    = self.reps
         out["iterations_per_repetition"] = self.iters_rep
         out["rep_misses"]     = (self.rep_misses + [{"primary": 0, "secondary": 0}] * self.reps)[:self.reps]
@@ -1573,7 +1586,8 @@ class Scheduler:
                 text, critical = self.generate_timeline_state(i, seq, critical_path)
             instructions.append([r.iteration, r.s_idx, cycles[0][0] - 1, r.port_used, text, critical,
                                  r.memAddr, {"wrong": r.wrong, "mispredicted": r.mispredicted,
-                                             "rep": r.iteration // self.iters_rep if self.reps > 1 else 0}])
+                                             "rep": r.iteration // self.iters_rep if self.reps > 1 else 0,
+                                             **({"prediction": r.prediction} if r.prediction else {})}])
 
         timelineJson = {
             "cycles": self.cycles,
