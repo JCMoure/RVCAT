@@ -6,11 +6,17 @@
 # instructions) and its outcome (branches). The timing model (scheduler) follows that trace instead
 # of the strides and probabilities of a non-executable program; the Cache panel uses its accesses.
 #
-# Phase 1: one loop (the body, forward branches "if c skip k" and the final "if c go back"), scalar
-# instructions, 1D and 2D arrays (2D stored by rows), indexes in elements. No vector instructions,
-# no repetitions of the loop (Rep), no block after it.
+# Scalar instructions, 1D and 2D arrays (2D stored by rows), indexes in elements. No vector
+# instructions yet. Two ways to write the control flow, which cannot be mixed in a program:
+#   - a list of instructions with labels: "go to L" (always) and "if c go to L" (c: a variable). It
+#     starts at the first instruction and ends after the last one, or with a branch to "end". A loop
+#     is a backward branch: each one counts S operations (its "stride") every time it is executed;
+#     by default, 1 in the innermost loops and 0 in the other ones;
+#   - one loop: the body, forward branches "if c skip k" and the final "if c go back".
+# An outer repetition (Rep) and the code after a loop are instructions of the list.
 #
 # Program JSON:
+#   "instruction_list": [{"label": "L1" (optional), "text": ...}, ...]
 #   "declarations": [{"name", "type": INT|FLOAT, "size", "signed": true}]   (types of the variables)
 #   "data": {
 #     "seed": 1,
@@ -31,6 +37,10 @@ import zlib
 from fractions import Fraction
 
 MAX_STEPS   = 200000        # dynamic instructions (the same limit as the repetitions of the loop)
+END         = "end"         # reserved label: after the last instruction
+GO_TO       = re.compile(r"^(?:if\s+(.+?)\s+)?go\s+to\s+(\S+)$")
+OLD_BRANCH  = re.compile(r"^if\s+.+\s+(?:go\s+back|skip\s+\d+)$")
+NAME        = re.compile(r"^[A-Za-z_]\w*$")
 MAX_ELEMENTS = 1 << 20      # elements of all the arrays
 ALIGN       = 64            # the base address of each array is a multiple of this
 SIZES       = {"byte": 1, "half": 2, "word": 4, "long": 8, "single": 4, "double": 8}
@@ -44,6 +54,11 @@ class ExecError(ValueError):
 
 def is_executable(program_json) -> bool:
     return isinstance(program_json, dict) and isinstance(program_json.get("data"), dict)
+
+
+def has_labels(instruction_list) -> bool:
+    # the control flow is written with labels
+    return any(d.get("label") or GO_TO.match((d.get("text") or "").strip()) for d in instruction_list)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -321,9 +336,9 @@ class Machine:
         self.N = int(N)
         self.instrs = list(program_json.get("instruction_list", []))
         if program_json.get("epilogue"):
-            raise ExecError("An executable program cannot have a block after the loop yet (a later phase).")
+            raise ExecError("An executable program has no block after the loop: write those instructions after it, with labels.")
         if int(program_json.get("rep", 1) or 1) > 1:
-            raise ExecError("An executable program cannot be repeated (Rep > 1) yet: write the outer loop (a later phase).")
+            raise ExecError("An executable program has no repetitions (Rep > 1): write the outer loop, with labels.")
         if not self.instrs:
             raise ExecError("The program has no instructions.")
         data = program_json.get("data") or {}
@@ -338,6 +353,7 @@ class Machine:
         self.types = self._register_types()
         self.regs = {}
         self._init_registers(data.get("registers") or {})
+        self._read_labels()
         self.code, self.reads = [], []       # reads: the registers that each instruction reads, in order
         every = set()
         for i, d in enumerate(self.instrs):
@@ -353,9 +369,90 @@ class Machine:
                 self.regs[name] = 0.0 if t is not None and t.kind == "FLOAT" else 0
         self.regs0   = dict(self.regs)                                     # the state before the execution
         self.memory0 = {a.name: list(a.values) for a in self.arrays.values()}
-        last = self.code[-1]
-        if last[0] != "loop":
+        if self.old_style and self.code[-1][0] != "loop":
             raise ExecError("The last instruction must be the branch of the loop: 'if c go back'.")
+        for name in self.labels:
+            if name in self.used_registers or name in self.types or name in self.arrays:
+                raise ExecError(f"The label {name} has the name of a variable or an array")
+        self._find_loops()
+
+    # ---- control flow ----
+    def _read_labels(self):
+        self.labels = {}                    # name -> index of its instruction
+        for i, d in enumerate(self.instrs):
+            name = (d.get("label") or "").strip()
+            if not name:
+                continue
+            if not NAME.match(name):
+                raise ExecError(f"Instruction {i}: '{name}' is not a valid label (letters, digits and _)")
+            if name == END:
+                raise ExecError(f"Instruction {i}: the label '{END}' is reserved: it is after the last instruction")
+            if name in self.labels:
+                raise ExecError(f"Instruction {i}: the label {name} is repeated (instruction {self.labels[name]})")
+            self.labels[name] = i
+        texts = [(d.get("text") or "").strip() for d in self.instrs]
+        self.old_style = any(OLD_BRANCH.match(t) for t in texts)
+        if self.old_style and has_labels(self.instrs):
+            i = next(i for i, t in enumerate(texts) if OLD_BRANCH.match(t))
+            raise ExecError(f"Instruction {i} ({texts[i]}): in a program with labels, use 'if c go to L'")
+
+    def _find_loops(self):
+        # loops: [(first, last)], the outer ones first: one for each target of backward branches.
+        # inside[s]: the loops of instruction s, from the outermost to the innermost.
+        # counted: backward branch -> operations each time it is executed.
+        n = len(self.code)
+        self.backward, ends = {}, {}
+        for s, op in enumerate(self.code):
+            target = 0 if op[0] == "loop" else op[2] if op[0] == "branch" else None
+            if target is not None and target <= s:
+                self.backward[s] = target
+                ends[target] = max(s, ends.get(target, s))
+        self.loops = sorted(ends.items(), key=lambda x: (x[0], -x[1]))
+        self.inside = [[l for l, (a, b) in enumerate(self.loops) if a <= s <= b] for s in range(n)]
+        self.unconditional = {s for s, op in enumerate(self.code) if op[0] == "branch" and op[1] is None}
+        self.counted = {}
+        for s, target in self.backward.items():
+            a, b = target, ends[target]
+            innermost = not any(a <= x and y <= b and (x, y) != (a, b) for x, y in self.loops)
+            stride = self.instrs[s].get("stride")
+            try:
+                self.counted[s] = int(innermost) if stride in (None, "") else int(stride)
+            except (TypeError, ValueError):
+                raise ExecError(f"{self.code[s][-1]}: S is not an integer ({stride})")
+        seen, todo = set(), [0]
+        while todo:
+            s = todo.pop()
+            if s >= n or s in seen:
+                continue
+            seen.add(s)
+            op = self.code[s]
+            if op[0] == "branch":
+                todo.append(op[2])
+                if op[1] is None:
+                    continue
+            elif op[0] == "skip":
+                todo.append(s + 1 + op[2])
+            todo.append(s + 1)
+        self.unreachable = [s for s in range(n) if s not in seen]       # (a warning of the web)
+
+    def loop_name(self, l):
+        first = self.loops[l][0]
+        return next((name for name, i in self.labels.items() if i == first), f"of instruction {first}")
+
+    def paths(self, n=None):
+        # for each of the first n executed instructions, the iteration of each loop around it, from the
+        # outermost to the innermost (from 0): [2, 5] is the iteration 5 of the inner loop, in the 2 of the outer
+        count, before = [0] * len(self.loops), -1
+        for s, *_ in self.trace[:n]:
+            again = self.backward.get(before) if s <= before else None
+            for l in self.inside[s]:
+                first, last = self.loops[l]
+                if not first <= before <= last:
+                    count[l] = 0
+                elif again == first:
+                    count[l] += 1
+            yield [count[l] for l in self.inside[s]]
+            before = s
 
     # ---- data ----
     def _number(self, v, what):
@@ -536,6 +633,14 @@ class Machine:
         m = re.match(r"^if\s+(.+?)\s+go\s+back$", text)
         if m:
             return ("loop", c.compile(m.group(1)), where)
+        m = GO_TO.match(text)
+        if m:
+            cond, label = m.groups()
+            if label != END and label not in self.labels:
+                raise ExecError(f"{where}: there is no label {label}")
+            if cond is not None and not NAME.match(cond):
+                raise ExecError(f"{where}: the condition must be a variable: 'c = {cond}', and then 'if c go to {label}'")
+            return ("branch", c.compile(cond) if cond else None, self.labels.get(label, len(self.instrs)), where)
         m = re.match(r"^if\s+(.+?)\s+skip\s+(\d+)$", text)
         if m:
             k = int(m.group(2))
@@ -591,13 +696,16 @@ class Machine:
         # trace: [(s, k, addr, taken)] of the correct path; addr -1 (no memory), taken None (no branch)
         trace = []
         values = []                        # the value written by each executed instruction (or None)
-        branches = {}                      # s -> [executed, taken]
+        branches = {}                      # s -> [executed, taken]     (conditional branches)
+        jumps = {}                         # s -> executed              (unconditional ones)
         regs, types, code, n = self.regs, self.types, self.code, len(self.code)
         k = s = 0
-        while True:
+        # k: the iteration of the loop; in a program with labels, the backward branches taken before
+        # (with the static index, it identifies each executed instruction)
+        while s < n:
             if len(trace) >= max_steps:
-                raise ExecError(f"The loop did not end after {max_steps:,} instructions "
-                                f"(iteration {k}): check its condition, or reduce N.")
+                self.trace = trace
+                raise ExecError(self._endless(max_steps, k))
             op = code[s]
             kind = op[0]
             where = op[-1]
@@ -627,6 +735,19 @@ class Machine:
                     e, addr = self.address(arr, idx, where, check=False)
                     trace.append((s, k, addr, None)); values.append(None)
                     s += 1
+                elif kind == "branch":
+                    _, fn, target, _ = op
+                    taken = True if fn is None else bool(fn(regs))
+                    if fn is None:
+                        jumps[s] = jumps.get(s, 0) + 1
+                    else:
+                        st = branches.setdefault(s, [0, 0]); st[0] += 1; st[1] += taken
+                    trace.append((s, k, -1, taken)); values.append(None if fn is None else int(taken))
+                    if taken:
+                        k += target <= s
+                        s = target
+                    else:
+                        s += 1
                 elif kind == "skip":
                     _, fn, kk, _ = op
                     taken = bool(fn(regs))
@@ -646,8 +767,24 @@ class Machine:
                 raise
             except (ZeroDivisionError, OverflowError, TypeError, ValueError) as e:
                 raise ExecError(f"{where}: {e}")
-        self.trace, self.values, self.branches, self.iterations = trace, values, branches, k
+        self.trace, self.values, self.branches = trace, values, branches
+        self.iterations = k if self.old_style else k + 1
+        executed = {**jumps, **{s: e for s, (e, _) in branches.items()}}
+        self.operations = sum(executed.get(s, 0) * each for s, each in self.counted.items())
         return self
+
+    def _endless(self, max_steps, k):
+        # (the loop that does not end: of the ones being executed, the one with more iterations)
+        if self.old_style or not self.loops:
+            where = f"The loop did not end after {max_steps:,} instructions (iteration {k})"
+        else:
+            path, inside = [], []
+            for path in self.paths():
+                pass
+            inside = self.inside[self.trace[-1][0]]
+            count, l = max(zip(path, inside), default=(0, 0))
+            where = f"The program did not end after {max_steps:,} instructions (loop {self.loop_name(l)}, iteration {count})"
+        return where + ": check its condition, or reduce N."
 
     # ---- the values, step by step, for the web ----
     def register_types(self):
@@ -685,7 +822,9 @@ class Machine:
             arrays.append({"name": a.name, "type": repr(a.type), "dims": a.dims, "base": a.base,
                            "elem_size": a.type.size, "values": [js(v) for v in a.values[:max_elements]],
                            "truncated": len(a.values) > max_elements})
-        return {"instructions": len(self.trace), "iterations": self.iterations, "registers": regs,
+        return {"instructions": len(self.trace), "iterations": self.iterations, "operations": self.operations,
+                "loops": [{"first": a, "last": b} for a, b in self.loops], "unreachable": self.unreachable,
+                "registers": regs,
                 "arrays": arrays,
                 "branches": {str(s): {"executed": e, "taken": t} for s, (e, t) in sorted(self.branches.items())}}
 

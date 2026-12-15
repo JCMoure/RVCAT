@@ -1,5 +1,7 @@
 import json
 
+from . import functional
+
 global _program
 
 MAX_SEARCH_DEPTH = 24   # binary search: at most 2^24 elements (the iterations after the last one probe the key)
@@ -40,6 +42,7 @@ class Instruction:
         self.access   = ""
         self.ahead    = 0
         self.path     = ""
+        self.label    = ""   # executable programs with labels (functional.py): the label of the instruction
 
     def from_json(data: dict):
         instr = Instruction()
@@ -62,6 +65,7 @@ class Instruction:
         instr.access     = data.get("access", "") or ""
         instr.ahead      = int(data.get("ahead", 0) or 0)
         instr.path       = data.get("path", "") or ""
+        instr.label      = data.get("label", "") or ""
         instr.latency    = data.get("latency", 0)
         instr.ports      = data.get("ports", 0)
         return instr
@@ -88,7 +92,8 @@ class Instruction:
             "mispredict": self.mispredict,
             "access":   self.access,
             "ahead":    self.ahead,
-            "path":     self.path
+            "path":     self.path,
+            **({"label": self.label} if self.label else {})
         }
     
 # the values of an array are given to the Cache panel up to this number of elements (it draws no more)
@@ -415,9 +420,15 @@ class Program:
     # ------------------------------------------------------------------------------------------
     # Conditional forward branches inside the loop body: "if c skip k" (type BRANCH, constant k)
     # ------------------------------------------------------------------------------------------
+    def has_labels(self):
+        return functional.has_labels([{"label": i.label, "text": i.text} for i in self.instruction_list])
+
     def conditional_branches(self):
         # [(index, k)]: the branch at index skips the next k instructions when it is taken
+        # (in a program with labels, the branches follow the functional execution)
         out = []
+        if self.has_labels():
+            return out
         for i, inst in enumerate(self.instruction_list[:-1]):
             if inst.type == "BRANCH":
                 try:
@@ -544,7 +555,7 @@ class Program:
               ArrayName = inst.source2
               Arrays.append  (ArrayName)
             elif inst.type == "BRANCH":  # if stride is not 1, then it defines the loop counter stride
-              if inst.stride != 1:
+              if inst.stride != 1 and not self.has_labels():
                 self.loop_stride= inst.stride
 
         # Eliminar duplicados preservando orden y filtrar strings vacíos en un solo paso
@@ -648,7 +659,6 @@ class Program:
         #   totals:   {accesses, hit, cold, capacity, writebacks, per_instruction: {index: {...}}}
         #   truncated: steps beyond max_steps are counted in totals but not listed
         import random
-        from . import functional
         prog = Program()
         prog.instruction_list = [Instruction.from_json(d) for d in programJSON.get("instruction_list", [])]
         prog.n = len(prog.instruction_list)
@@ -740,12 +750,12 @@ class Program:
             # value: the one read or written (not for a PREFETCH); regs: the registers changed since the
             # previous access, this one included
             changed = {}
-            for (s_, k, addr, _), st in zip(machine.trace, machine.steps()):
+            for (s_, k, addr, _), st, path in zip(machine.trace, machine.steps(), machine.paths()):
                 if "w" in st:
                     changed[st["w"][0]] = st["w"][1]
                 inst = prog.instruction_list[s_]
                 if addr >= 0 and is_access(inst):
-                    extra = {"regs": changed}
+                    extra = {"regs": changed, "path": path}
                     if "v" in st or "w" in st:
                         extra["value"] = st["v"] if "v" in st else st["w"][1]
                     access(0, k, s_, inst, addr, extra)

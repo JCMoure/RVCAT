@@ -1102,9 +1102,8 @@ class Scheduler:
         self.exit_mispredict = False
         self.iterations = self.iters_rep = max(1, self.exec.iterations)
         self.speculation = "stall"
-        last = _program.n - 1
-        self.counters = {b: 1 for b in self.skips}
-        self.counters[last] = 3            # the branch of a loop: predicted taken at the start
+        # at the start, the branch of a loop (backward) is predicted taken, and the other ones not taken
+        self.counters = {b: 3 if b in self.exec.backward else 1 for b in self.exec.branches}
 
     def _outcome(self, b, k):
         # outcome (taken) of conditional branch b in iteration k
@@ -1128,7 +1127,6 @@ class Scheduler:
         dw = self.dispWidth
         stop = None
         trace = self.exec_trace
-        last = self.num_instr - 1
         while dw and not self.window.is_full() and not self.dispatch_done:
             if self.cycles < self.stall_until or self.blocked_by is not None:
                 stop = "branch" if self.blocked_by is None else "branch-wait"
@@ -1160,13 +1158,13 @@ class Scheduler:
             self.tpos += 1
             if self.tpos >= len(trace):
                 self.dispatch_done = True
-            if taken is not None:
+            if taken is not None and s not in self.exec.unconditional:
                 self.branches_executed += 1
                 if self._mispredicted(s, taken, inst):
                     inst.mispredicted = True
                     inst.checkpoint   = dict(self.rename)
                     self.mispredictions += 1
-                    if s == last and not taken:
+                    if s in self.exec.backward and not taken:
                         self.exit_mispredictions += 1
                     if not self.dispatch_done:
                         self.blocked_by = d
@@ -1441,6 +1439,9 @@ class Scheduler:
         out["branch"]         = self._branch_statistics()
         if self.exec is not None:
             out["execution"] = self.exec.state_json()
+            # the operations of the algorithm (S of each loop), for programs with several loops
+            ops = self.exec.operations
+            out["operations"], out["cycles_per_operation"] = ops, self.cycles / ops if ops > 0 else None
             for b, branch in out["execution"]["branches"].items():
                 branch.update(self._predictor_json(int(b)))
         out["repetitions"]    = self.reps
@@ -1456,7 +1457,8 @@ class Scheduler:
         if self.exec is None or not rows:
             return {}
         steps = list(self.exec.steps(max(rows) + 1))
-        return {"values": [steps[d] for d in rows], "value_types": self.exec.register_types(),
+        paths = list(self.exec.paths(max(rows) + 1))       # the iteration of each loop around the instruction
+        return {"paths": [paths[d] for d in rows], "values": [steps[d] for d in rows], "value_types": self.exec.register_types(),
                 "array_types": {a.name: repr(a.type) for a in self.exec.arrays.values()}}
 
     def _timeline_dynamic(self, ports, nret):
