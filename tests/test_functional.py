@@ -188,6 +188,44 @@ class SimulationTest(unittest.TestCase):
         self.assertEqual(trace['totals']['cold'], 32)
         self.assertEqual([s['elem'] for s in trace['steps'][:3]], [0, 1, 2])
 
+    def test_the_values_of_each_step(self):
+        m = F.execute(f1('sorted'), 8)
+        st = list(m.steps(8))
+        self.assertEqual(st[0]['r'], [['x', 0]])
+        self.assertEqual(st[0]['e'], 'A[0]')
+        self.assertEqual(st[0]['w'], ['a', m.memory0['A'][0]])
+        self.assertEqual(st[2], {'r': [['a', st[0]['w'][1]], ['b', 0.5]], 'w': ['t', 0]})
+        self.assertEqual(st[3], {'r': [['t', 0]], 't': False})
+        self.assertEqual(st[4], {'r': [['a', st[0]['w'][1]], ['x', 0]], 'e': 'C[0]', 'v': st[0]['w'][1]})
+        self.assertEqual(m.memory0['C'], [0.0] * 8)            # before the execution
+        self.assertEqual(len(list(m.steps())), len(m.trace))
+
+    def test_the_names_of_the_elements_of_a_2D_array(self):
+        body = [I('x = A[i][j]', 'MEM', 'LOAD', 'word', 'x', 'i', 'A', 'j', ports=LD)] + LOOP
+        m = F.execute(program(body, {'A': {'dims': ['N', 3], 'init': {'kind': 'range'}}}, {'j': 2}), 4)
+        self.assertEqual([s['e'] for s in m.steps() if 'e' in s][1], 'A[1][2]')
+
+    def test_the_timeline_and_the_cache_give_the_values(self):
+        proc = dict(name='t', Nloop=20, dispatch=4, retire=4, ROBsize=64, sched='optimal', nBlocks=4,
+                    blkSize=32, mPenalty=10, mIssueTime=1, bPenalty=10)
+        t = json.loads(_scheduler.get_timeline({**proc, **f1('random')}, nret=30))
+        self.assertEqual(len(t['values']), len(t['instructions']))
+        for row, v in zip(t['instructions'], t['values']):     # the same instruction in both lists
+            self.assertEqual('t' in v, row[1] in (3, 7))
+            self.assertEqual('v' in v, row[1] == 4)
+        self.assertEqual(t['value_types']['a'], 'single')
+        c = json.loads(_program.get_cache_trace(f1('random'), 20, 4, 32))
+        first, store = c['steps'][0], next(s for s in c['steps'] if s['oper'] == 'STORE')
+        self.assertEqual(first['value'], c['arrays'][0]['values'][0])
+        self.assertEqual(first['regs'], {'a': first['value']})
+        self.assertEqual(store['value'], c['arrays'][0]['values'][store['elem']])
+        self.assertEqual(c['registers']['X'], 20)
+
+    def test_the_outputs_of_the_other_programs_do_not_change(self):
+        c = json.loads(_program.get_cache_trace({'instruction_list': BASE}, 20, 4, 32))
+        self.assertNotIn('registers', c)
+        self.assertNotIn('value', c['steps'][0])
+
     def test_a_program_without_data_is_not_executed(self):
         self.assertFalse(F.is_executable({'instruction_list': BASE}))
         r = simulate({'instruction_list': BASE})

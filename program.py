@@ -91,6 +91,10 @@ class Instruction:
             "path":     self.path
         }
     
+# the values of an array are given to the Cache panel up to this number of elements (it draws no more)
+MAX_SHOWN_VALUES = 1024
+
+
 class Process:
 
     def __init__(self) -> None:
@@ -693,7 +697,7 @@ class Program:
         bases   = {name: base for name, (base, _, _) in zip(prog.arrays, prog.array_addrs)}
         count   = [0]
 
-        def access(r, k, index, inst, addr):
+        def access(r, k, index, inst, addr, extra=None):
             first = addr // blkSize
             last_block = (addr + size_of(inst) * max(1, inst.lanes) - 1) // blkSize
             for block in range(first, last_block + 1):
@@ -726,16 +730,26 @@ class Program:
                     steps.append({"rep": r, "k": k, "index": index, "oper": inst.oper, "array": inst.source2,
                                   "elem": (addr - bases.get(inst.source2, 0)) // size_of(inst),
                                   "addr": int(addr), "block": int(block * blkSize), "result": result,
-                                  "line": line, "victim": None if victim is None else int(victim), "dirty": wb})
+                                  "line": line, "victim": None if victim is None else int(victim), "dirty": wb,
+                                  **(extra or {})})
 
         def is_access(inst):
             return inst.type in ("MEM", "VMEM") and inst.oper in ("LOAD", "STORE", "PREFETCH") and inst.source2 in prog.arrays
 
         if machine is not None:
-            for s_, k, addr, _ in machine.trace:
+            # value: the one read or written (not for a PREFETCH); regs: the registers changed since the
+            # previous access, this one included
+            changed = {}
+            for (s_, k, addr, _), st in zip(machine.trace, machine.steps()):
+                if "w" in st:
+                    changed[st["w"][0]] = st["w"][1]
                 inst = prog.instruction_list[s_]
                 if addr >= 0 and is_access(inst):
-                    access(0, k, s_, inst, addr)
+                    extra = {"regs": changed}
+                    if "v" in st or "w" in st:
+                        extra["value"] = st["v"] if "v" in st else st["w"][1]
+                    access(0, k, s_, inst, addr, extra)
+                    changed = {}
             reps = 1
         for r in range(reps if machine is None else 0):
             for k in range(iterations):
@@ -759,7 +773,16 @@ class Program:
 
         arrays = [{"name": name, "base": base, "elem_size": size, "bytes": total}
                   for name, (base, size, total) in zip(prog.arrays, prog.array_addrs)]
-        return json.dumps({"N": N, "S": S, "iterations": iterations, "rep": reps, "nBlocks": nBlocks,
+        execution = {}
+        if machine is not None:          # the registers and the memory before the execution
+            js = functional.js
+            execution = {"registers": {v: js(x) for v, x in sorted(machine.regs0.items())},
+                         "value_types": machine.register_types()}
+            for a in arrays:
+                a["type"] = repr(machine.arrays[a["name"]].type)
+                if len(machine.memory0[a["name"]]) <= MAX_SHOWN_VALUES:
+                    a["values"] = [js(v) for v in machine.memory0[a["name"]]]
+        return json.dumps({**execution, "N": N, "S": S, "iterations": iterations, "rep": reps, "nBlocks": nBlocks,
                            "blkSize": blkSize, "arrays": arrays, "steps": steps, "totals": totals,
                            "truncated": count[0] > max_steps, "repStrides": rep_strides})
 

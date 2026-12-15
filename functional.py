@@ -338,11 +338,21 @@ class Machine:
         self.types = self._register_types()
         self.regs = {}
         self._init_registers(data.get("registers") or {})
-        self.code = [self._compile(i, d) for i, d in enumerate(self.instrs)]
+        self.code, self.reads = [], []       # reads: the registers that each instruction reads, in order
+        every = set()
+        for i, d in enumerate(self.instrs):
+            self.used_registers = set()
+            self.code.append(self._compile(i, d))
+            names = re.findall(r"[A-Za-z_]\w*", _sources_of(d.get("text") or ""))
+            self.reads.append([v for v in dict.fromkeys(names) if v in self.used_registers])
+            every |= self.used_registers
+        self.used_registers = every
         for name in self.used_registers | set(self.types):     # registers start at 0 (of their type)
             if name not in self.regs:
                 t = self.types.get(name)
                 self.regs[name] = 0.0 if t is not None and t.kind == "FLOAT" else 0
+        self.regs0   = dict(self.regs)                                     # the state before the execution
+        self.memory0 = {a.name: list(a.values) for a in self.arrays.values()}
         last = self.code[-1]
         if last[0] != "loop":
             raise ExecError("The last instruction must be the branch of the loop: 'if c go back'.")
@@ -639,11 +649,33 @@ class Machine:
         self.trace, self.values, self.branches, self.iterations = trace, values, branches, k
         return self
 
+    # ---- the values, step by step, for the web ----
+    def register_types(self):
+        return {name: repr(t) for name, t in self.types.items()}
+
+    def steps(self, n=None):
+        # What each of the first n executed instructions reads and gives, in program order:
+        #   {"r": [[register, value]...], "w": [register, value], "e": "A[3]", "v": value stored, "t": taken}
+        # (w: not for stores, branches and prefetches; e: the element of a memory access)
+        regs = dict(self.regs0)
+        for (s, k, addr, taken), value in zip(self.trace[:n], self.values):
+            op = self.code[s]
+            out = {"r": [[v, js(regs.get(v, 0))] for v in self.reads[s]]}
+            if addr >= 0 or op[0] == "prefetch":
+                arr = op[2] if op[0] == "load" else op[1]
+                e = (addr - arr.base) // arr.type.size
+                out["e"] = f"{arr.name}[{e}]" if len(arr.dims) == 1 else f"{arr.name}[{e // arr.dims[1]}][{e % arr.dims[1]}]"
+            if op[0] in ("op", "load"):
+                regs[op[1]] = value
+                out["w"] = [op[1], js(value)]
+            elif op[0] == "store":
+                out["v"] = js(value)
+            elif taken is not None:
+                out["t"] = taken
+            yield out
+
     # ---- the state, for the web ----
     def state_json(self, max_elements=64):
-        # (NaN and infinities are not valid JSON: they are given as texts)
-        def js(v):
-            return v if not isinstance(v, float) or math.isfinite(v) else ("NaN" if v != v else ("inf" if v > 0 else "-inf"))
         regs = {}
         for name in sorted(self.regs):
             t = self.types.get(name)
@@ -656,6 +688,19 @@ class Machine:
         return {"instructions": len(self.trace), "iterations": self.iterations, "registers": regs,
                 "arrays": arrays,
                 "branches": {str(s): {"executed": e, "taken": t} for s, (e, t) in sorted(self.branches.items())}}
+
+
+def js(v):
+    # a value for JSON (NaN and the infinities are not valid JSON: they are given as texts)
+    return v if not isinstance(v, float) or math.isfinite(v) else ("NaN" if v != v else ("inf" if v > 0 else "-inf"))
+
+
+def _sources_of(text):
+    # the part of a text that reads registers: for a store, its value first and then its index
+    left, right = _split_assign(text)
+    if not right:
+        return text
+    return right + " " + left if "[" in left else right
 
 
 def _target_of(text):

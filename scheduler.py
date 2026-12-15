@@ -1439,6 +1439,13 @@ class Scheduler:
         ) if critical_path else {"instructions": [], "dispatch": 0, "retire": 0}
         return json.dumps(out)
 
+    def _row_values(self, rows):
+        if self.exec is None or not rows:
+            return {}
+        steps = list(self.exec.steps(max(rows) + 1))
+        return {"values": [steps[d] for d in rows], "value_types": self.exec.register_types(),
+                "array_types": {a.name: repr(a.type) for a in self.exec.arrays.values()}}
+
     def _timeline_dynamic(self, ports, nret):
         # the timeline simulates the iterations of the program (N/S; with repetitions or a block after
         # the loop, _setup_dynamic has set them for all the calls), cut at nret retired instructions
@@ -1577,6 +1584,8 @@ class Scheduler:
             # the instructions (rows) whose results each instruction reads: found by renaming at dispatch
             "producers": [sorted(set(r.deps or [])) for r in rows if states.get(r.d_idx)],
             "branch": self._branch_statistics(),
+            # an executable program: the values that each instruction (row) reads and gives
+            **self._row_values([r.d_idx for r in rows if states.get(r.d_idx)]),
             "repetitions": self.reps,
             "iterations_per_repetition": self.iters_rep,
             "resource_usage": {
