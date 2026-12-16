@@ -128,6 +128,7 @@ class Process:
         self.instruction_list = []      # list of instructions in the program (in program order)
         self.data = None        # executable program: its initial data (functional.py)
         self.declarations = []  # types of the variables (executable program)
+        self.loop = None        # (static analysis of a program with labels) number of the innermost loop
         
     def from_json(data: dict):
         process = Process()
@@ -181,6 +182,7 @@ class Process:
         process.instruction_list = data.get("instruction_list", [])
         process.data             = data.get("data") if isinstance(data.get("data"), dict) else None
         process.declarations     = data.get("declarations") or []
+        process.loop             = data.get("loop") if isinstance(data.get("loop"), int) else None
         return process
 
     def program_json(self) -> dict:
@@ -213,6 +215,14 @@ class Process:
             "epilogue":         self.epilogue,
             "instruction_list": self.instruction_list
         }
+
+_last_execution = [None, None]       # of the static analysis: each option of the graph asks for it again
+
+def _execute(process):
+    key = json.dumps([process.program_json(), process.Nloop], sort_keys=True)
+    if _last_execution[0] != key:
+        _last_execution[:] = [key, functional.execute(process.program_json(), process.Nloop)]
+    return _last_execution[1]
 
 class Program:
 
@@ -256,6 +266,8 @@ class Program:
         for instr_dict in instrs:
             self.instruction_list.append(Instruction.from_json(instr_dict))
         self.epilogue     = []
+        self.base         = 0      # (a loop of a program with labels) index of its first instruction
+        self.loop_paths   = None   # (idem) paths of its iterations in the execution: see load_loop
         self.n            = len(self.instruction_list)
         self.loop_stride  = 1  # by default, loop stride is 1
         self.variables    = [] # variable names (each appears only once, in program order)
@@ -438,8 +450,74 @@ class Program:
                 out.append((i, max(1, min(k, self.n - 2 - i))))
         return out
 
+    # ------------------------------------------------------------------------------------------
+    # Static analysis of a program with labels: one of its innermost loops. The functional
+    # execution says which path each iteration follows, and how many times.
+    # ------------------------------------------------------------------------------------------
+    MAX_LOOP_PATHS = 64          # the most frequent ones
+
+    def load_loop(self, process, loop=None):
+        # Loads the body of the innermost loop number `loop` (None: the one that executes more
+        # instructions) and returns its data:
+        #   loops:      the innermost loops [{"label", "first", "last", "iterations", "instructions"}]
+        #   loop:       the one loaded
+        #   chains:     {cyclic chain (instruction indices): probability of an iteration with it}
+        #   latency:    latency bound;  latencies: the one of each path
+        #   branches:   [{"index", "taken", "executed", "missed"}]
+        machine = _execute(process)
+        loops = machine.innermost_loops()
+        if not loops:
+            raise ValueError("The static analysis is about a loop, and no loop of this program does a whole iteration.")
+        if loop is None or not 0 <= loop < len(loops):
+            loop = max(range(len(loops)), key=lambda l: loops[l]["instructions"])
+        chosen = loops[loop]
+        first, last = chosen["first"], chosen["last"]
+        body = process.instruction_list[first:last + 1]
+        self.load_instruction_list(body)
+        self.base = first
+        paths = sorted(chosen["paths"].items(), key=lambda x: -x[1])[:self.MAX_LOOP_PATHS]
+        total = sum(c for _, c in paths)
+        self.loop_paths = [(c / total, [i - first for i in path]) for path, c in paths]
+
+        # The cyclic chains of each path. A chain of one iteration adds its latency in each iteration
+        # that follows the path, so its variable needs, in the mean, the sum of probability × latency.
+        # (A chain of several iterations counts only when it is in all the paths.)
+        chains, per_variable, latencies = {}, {}, []
+        for prob, path in self.loop_paths:
+            part = Program()
+            part.load_instruction_list([body[i] for i in path])
+            latencies.append(part.get_critical_latencies()[0])
+            longest = {}
+            for cycle in part.cyclic_paths:
+                chain = tuple(path[i] for i in cycle)
+                chains[chain] = chains.get(chain, 0.0) + prob
+                if sum(a >= b for a, b in zip(chain, chain[1:])) == 1:
+                    var = self.instruction_list[chain[-2]].destin
+                    latency = sum(self.instruction_list[i].latency for i in chain[:-1])
+                    longest[var] = max(latency, longest.get(var, 0))
+            for var, latency in longest.items():
+                per_variable[var] = per_variable.get(var, 0.0) + prob * latency
+        always = lambda prob: prob > 1 - 1e-9
+        chains = {c: p for c, p in chains.items() if always(p) or self._chain_iterations(c) == 1}
+        bounds = list(per_variable.values()) + [self._chain_cycles(c) for c, p in chains.items() if always(p)]
+        self.cyclic_paths = [list(c) for c in chains]
+        self.inst_cyclic  = sorted({i for c in chains for i in c})
+        return {"loops": [{k: v for k, v in l.items() if k != "paths"} for l in loops], "loop": loop,
+                "chains": chains, "per_variable": per_variable, "latency": max(bounds, default=0),
+                "latencies": latencies, "branches": machine.loop_branches(first, last),
+                "operations": sum(p * machine.counted.get(first + path[-1], 0) for p, path in self.loop_paths)}
+
+    @staticmethod
+    def _chain_iterations(chain):
+        return sum(a >= b for a, b in zip(chain[:-1], chain[1:]))
+
+    def _chain_cycles(self, chain):
+        return sum(self.instruction_list[i].latency for i in chain[:-1]) / self._chain_iterations(chain)
+
     def execution_paths(self, max_paths=4096):
         # Paths of one iteration: [(probability, [executed instruction indices])]
+        if self.loop_paths is not None:
+            return self.loop_paths
         skips = dict(self.conditional_branches())
         paths = []
 
@@ -961,14 +1039,23 @@ class Program:
         colors = ["lightblue", "greenyellow", "lightyellow", 
                   "lightpink", "lightgrey",   "lightcyan", "lightcoral"]
 
-        self.load_instruction_list(instrs)
+        # instrs: a list of instructions, or (a program with labels) a process: the graph of one of its loops
+        looped = isinstance(instrs, dict)
+        if looped:
+            process = Process.from_json(instrs)
+            self.load_loop(process, process.loop)
+        else:
+            self.load_instruction_list(instrs)
+        base = self.base
 
         # conditional branches: dashed conditional instructions, one edge per possible producer
         # (labeled with its probability) and dotted control edges (not data dependences)
         branches     = self.conditional_branches()
-        alternatives = self.producer_alternatives() if branches else {}
-        exec_probs   = self.execution_probabilities() if branches else None
+        alternatives = self.producer_alternatives() if branches or looped else {}
+        exec_probs   = self.execution_probabilities() if branches or looped else None
         conditional  = {j for i, k in branches for j in range(i + 1, i + 1 + k)}
+        if looped:
+            conditional = {j for j in range(self.n) if exec_probs[j] < 1 - 1e-9}
 
         recurrent_paths = self.cyclic_paths
 
@@ -991,16 +1078,16 @@ class Program:
             out +=  " margin=\"0.05,0\", fontname=\"courier\"];\n"
 
             for inst_id in range(self.n):
-                if show_internal or (inst_id in self.inst_cyclic):
+                if (show_internal and not (looped and exec_probs[inst_id] == 0)) or (inst_id in self.inst_cyclic):
                   lat = self.instruction_list[inst_id].latency
                   txt = escape_html(self.instruction_list[inst_id].text)
-                  out += f"  i{iter_id}s{inst_id} ["
+                  out += f"  i{iter_id}s{inst_id + base} ["
                   if inst_id in conditional:
                     out += "style=\"filled,dashed\", "
                   out +=  "label=<<B>"
                   if show_latency:
                     out += f"<FONT COLOR=\"red\">({lat})</FONT> "
-                  out += f"{inst_id}"
+                  out += f"{inst_id + base}"
                   if inst_id in conditional:
                     out += f" <FONT COLOR=\"gray30\">[p={exec_probs[inst_id]:.2f}]</FONT>"
                   if show_small:
@@ -1100,14 +1187,14 @@ class Program:
 
               if i_id == -1:  # inst_id depends on Constant
                 if show_full and show_internal:
-                  out += f"  Const{var} -> i{iter_id}s{inst_id}[color=grey,tooltip=\"depends on constant\"];\n"
+                  out += f"  Const{var} -> i{iter_id}s{inst_id + base}[color=grey,tooltip=\"depends on constant\"];\n"
                 continue
 
               if i_id == -3:  # inst_id depends on Read-Only variable
                 if show_full and show_internal:
                   label  = self.variables[var]
                   RdOnly_id = self.read_only.index(label)
-                  out += f"  RdOnly{RdOnly_id} -> i{iter_id}s{inst_id}[color=green,tooltip=\"depends on read-only variable\"];\n"
+                  out += f"  RdOnly{RdOnly_id} -> i{iter_id}s{inst_id + base}[color=green,tooltip=\"depends on read-only variable\"];\n"
                 continue
 
               # inst_id depends on "normal" variable
@@ -1117,7 +1204,7 @@ class Program:
                   for (w, d, prob) in alts:
                       src_iter = iter_id - d
                       if src_iter >= 1:
-                          src = f"i{src_iter}s{w}"
+                          src = f"i{src_iter}s{w + base}"
                       else:
                           lc = next((n for n, (_, lc_var) in enumerate(self.loop_carried) if lc_var == name), None)
                           if lc is None:
@@ -1130,8 +1217,8 @@ class Program:
                       text  = "" if show_small and certain else (name if certain else f"{name} {prob:.2f}")
                       style = ("color=red, penwidth=2.0, " if recurrent else "") + ("" if certain else "style=dashed, ")
                       before = "" if d == 0 else f" of {d} iteration(s) before"
-                      out += f"  {src} -> i{iter_id}s{inst_id} [label=\"{text}\", {style}"
-                      out += f"tooltip=\"{name}: produced by instruction {w}{before} with probability {prob:.2f}\"];\n"
+                      out += f"  {src} -> i{iter_id}s{inst_id + base} [label=\"{text}\", {style}"
+                      out += f"tooltip=\"{name}: produced by instruction {w + base}{before} with probability {prob:.2f}\"];\n"
                   continue
               # Check if current dependence is a part of a cyclical path
               in_cyclic   = inst_id in self.inst_cyclic
@@ -1144,7 +1231,7 @@ class Program:
                   arrow = ""
 
               if inst_id > i_id: ## Not loop-carried
-                  in_var = f"i{iter_id}s{i_id}"
+                  in_var = f"i{iter_id}s{i_id + base}"
                   if show_small:
                     label = ""
                   else:
@@ -1159,18 +1246,18 @@ class Program:
                              break
                       label  = ""
                   else:
-                      in_var = f"i{iter_id-1}s{i_id}"
+                      in_var = f"i{iter_id-1}s{i_id + base}"
                       if show_small:
                           label = ""
                       else:
                           label  = self.variables[var]
 
               if is_recurrent:
-                  out += f"  {in_var} -> i{iter_id}s{inst_id} [label=\"{label}\","
+                  out += f"  {in_var} -> i{iter_id}s{inst_id + base} [label=\"{label}\","
                   out += f" labeltooltip=\"dependence variable: {label}\","
                   out += f" tooltip=\"dependence on cyclical path\", {arrow}];\n"
               elif show_internal:
-                  out += f"  {in_var} -> i{iter_id}s{inst_id} [label=\"{label}\","
+                  out += f"  {in_var} -> i{iter_id}s{inst_id + base} [label=\"{label}\","
                   out += f" labeltooltip=\"dependence variable: {label}\","
                   out += f" tooltip=\"not on cyclical path\", {arrow}];\n"
 
@@ -1189,18 +1276,26 @@ class Program:
            (prod_id,_) = self.loop_carried[LoopCar_id]
            cyclic      = prod_id in self.inst_cyclic
            if cyclic:
-               out += f"  i{max_iters}s{prod_id} -> OutCar{LoopCar_id}[color=red, penwidth=2.0,tooltip=\"cyclic output dependence\"];\n"
+               out += f"  i{max_iters}s{prod_id + base} -> OutCar{LoopCar_id}[color=red, penwidth=2.0,tooltip=\"cyclic output dependence\"];\n"
            elif show_internal:
-               out += f"  i{max_iters}s{prod_id} -> OutCar{LoopCar_id}[color=blue, penwidth=2.0, tooltip=\"non-cyclic output dependence\"];\n"
+               out += f"  i{max_iters}s{prod_id + base} -> OutCar{LoopCar_id}[color=blue, penwidth=2.0, tooltip=\"non-cyclic output dependence\"];\n"
 
         return out + "}\n"
 
     def get_performance_analysis(self, processJSON) -> dict:
 
         process = Process.from_json(processJSON)
-        self.load_instruction_list(process.instruction_list)
+        info = None
+        if process.data is not None and functional.has_labels(process.instruction_list):
+            info = self.load_loop(process, process.loop)
+        else:
+            self.load_instruction_list(process.instruction_list)
 
         analysis = { "name": getattr(process, 'name', '') }
+        if info:
+            analysis["Loops"] = info["loops"]
+            analysis["Loop"]  = info["loop"]
+            analysis["OperationsPerIter"] = info["operations"]
         
         dw = process.dispatch
         rw = process.retire
@@ -1215,8 +1310,8 @@ class Program:
 
         # conditional branches: each instruction counts with its probability of being executed
         branches = self.conditional_branches()
-        weights  = self.execution_probabilities() if branches else None
-        expected = sum(weights) if branches else self.n
+        weights  = self.execution_probabilities() if branches or info else None
+        expected = sum(weights) if weights else self.n
 
         dw_cycles = expected / dw
         rw_cycles = expected / rw
@@ -1246,6 +1341,13 @@ class Program:
             analysis["ThroughputRange"] = {"with_blocks": t_with, "without_blocks": t_without,
                                            "min": min(t_with, t_without), "max": max(t_with, t_without)}
 
+        if info:
+            max_latency = info["latency"]
+            if len(self.loop_paths) > 1:         # one value for each path
+                times = [throughput_time([float(j in path) for j in range(self.n)]) for _, path in self.loop_paths]
+                analysis["LatencyRange"]    = {"min": min(info["latencies"]), "max": max(info["latencies"])}
+                analysis["ThroughputRange"] = {"min": min(times), "max": max(times)}
+
         port_groups = self.relevant_port_groups(used_ports, weights)
         port_cycles = max((g["cycles"] for g in port_groups), default=0)
         max_cycles  = max(port_cycles, dw_cycles, rw_cycles)
@@ -1268,7 +1370,7 @@ class Program:
             # Cost of a misprediction: the instructions after the branch are not useful from its
             # dispatch until it resolves (resolution latency, approximated by the dependence chain
             # that computes its condition) plus the branch penalty of the processor
-            info, mispredictions, mispredict_time = [], 0.0, 0.0
+            rows, mispredictions, mispredict_time = [], 0.0, 0.0
             for i, k in branches:
                 inst = self.instruction_list[i]
                 estimated = inst.mispredict is None
@@ -1276,11 +1378,36 @@ class Program:
                 resolution = self.resolution_latency(i)
                 mispredictions  += weights[i] * rate
                 mispredict_time += weights[i] * rate * (resolution + process.bPenalty)
-                info.append({"index": i, "skip": k, "prob": inst.prob, "mispredict": rate,
+                rows.append({"index": i, "skip": k, "prob": inst.prob, "mispredict": rate,
                              "estimated": estimated, "exec_prob": weights[i], "resolution": resolution,
                              "cost": resolution + process.bPenalty})
-            analysis["Branches"] = info
+            analysis["Branches"] = rows
             analysis["ExecProbability"] = weights
+            analysis["MispredictionsPerIter"] = mispredictions
+            analysis["BranchPenalty"] = process.bPenalty
+            analysis["MispredictTime"] = mispredict_time
+            analysis["EstimatedTime"] = cycles_limit + mispredict_time
+
+        if info:
+            # the branches of the loop, also the ones that leave it, with the mispredictions of the execution
+            analysis["ExecProbability"] = [0.0] * self.base + weights
+            rows, mispredictions, mispredict_time = [], 0.0, 0.0
+            iterations = info["loops"][info["loop"]]["iterations"]
+            for b in info["branches"]:
+                path = next((path for _, path in self.loop_paths if b["index"] - self.base in path), None)
+                if path is None:
+                    continue
+                part = Program()
+                part.load_instruction_list([process.instruction_list[self.base + i] for i in path])
+                resolution = part.resolution_latency(path.index(b["index"] - self.base))
+                rate = b["missed"] / iterations
+                mispredictions  += rate
+                mispredict_time += rate * (resolution + process.bPenalty)
+                rows.append({"index": b["index"], "prob": b["taken"] / b["executed"],
+                             "mispredict": b["missed"] / b["executed"], "estimated": False,
+                             "exec_prob": weights[b["index"] - self.base], "resolution": resolution,
+                             "cost": resolution + process.bPenalty})
+            analysis["Branches"] = rows
             analysis["MispredictionsPerIter"] = mispredictions
             analysis["BranchPenalty"] = process.bPenalty
             analysis["MispredictTime"] = mispredict_time
@@ -1295,7 +1422,7 @@ class Program:
         #   throughput:   instructions per cycle of the resource (width or number of ports)
         #   cycles:       len(instructions) / throughput  (cycles per iteration)
         #   bottleneck:   True when cycles is the throughput bound
-        all_instrs = list(range(self.n))
+        all_instrs = [i for i in range(self.n) if not info or weights[i] > 0]
         #   expected:     instructions executed per iteration (each one with its probability)
         bounds = [
             {"resource": "Dispatch", "ports": [], "instructions": all_instrs, "excluded": [],
@@ -1305,6 +1432,9 @@ class Program:
         ] + [dict(resource="Ports", **g) for g in port_groups]
         for b in bounds:
             b["bottleneck"] = b["cycles"] == max_cycles
+            if info:                             # the instructions of the program, not of the loop
+                b["instructions"] = [self.base + i for i in b["instructions"] if weights[i] > 0]
+                b["excluded"] = [{**e, "index": self.base + e["index"]} for e in b["excluded"] if weights[e["index"]] > 0]
         analysis["Throughput-Bounds"] = bounds
 
         # Latency bound of every cyclic (loop-carried) dependence chain. Each entry:
@@ -1320,14 +1450,25 @@ class Program:
             latencies = [self.instruction_list[i].latency for i in chain]
             iters     = sum(a >= b for a, b in zip(path[:-1], path[1:]))
             cycles    = sum(latencies) / iters
-            latency_bounds.append({
+            bound = {
                 "variable":     self.instruction_list[chain[-1]].destin,
                 "instructions": chain,
                 "latencies":    latencies,
                 "iterations":   iters,
                 "cycles":       cycles,
                 "bottleneck":   cycles == max_latency,
-            })
+            }
+            if info:
+                #   probability: of an iteration with this chain;  cycles: in the mean
+                #   variable_cycles: with the chains that the same variable has in other paths
+                prob = info["chains"][tuple(path)]
+                bound["instructions"] = [self.base + i for i in chain]
+                if prob < 1 - 1e-9:
+                    bound["probability"] = prob
+                    bound["cycles"] = cycles * prob
+                    bound["variable_cycles"] = info["per_variable"][bound["variable"]]
+                    bound["bottleneck"] = bound["variable_cycles"] == max_latency
+            latency_bounds.append(bound)
         analysis["Latency-Bounds"] = latency_bounds
 
         return json.dumps(analysis, indent=2)

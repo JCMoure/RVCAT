@@ -454,6 +454,55 @@ class Machine:
             yield [count[l] for l in self.inside[s]]
             before = s
 
+    # ---- the innermost loops, for the static analysis ----
+    def innermost_loops(self):
+        # Those that do some whole iteration: {"label", "first", "last", "iterations", "instructions"
+        # (executed in the loop), "paths": {(executed instructions of a whole iteration): times}}.
+        # An iteration is whole when it goes back to the first instruction, or leaves after the last one.
+        out = []
+        for l, (a, b) in enumerate(self.loops):
+            if any(m != l and a <= x and y <= b for m, (x, y) in enumerate(self.loops)):
+                continue
+            paths, path, before, iterations, inside = {}, None, -1, 0, 0
+
+            def whole():
+                paths[tuple(path)] = paths.get(tuple(path), 0) + 1
+
+            for s, *_ in self.trace:
+                if s == a:
+                    if path is not None and self.backward.get(before) == a:
+                        whole()
+                    path = [s]
+                    iterations += 1
+                elif a <= s <= b:
+                    if path is not None:
+                        path.append(s)
+                else:
+                    if path is not None and before == b:
+                        whole()
+                    path = None
+                inside += a <= s <= b
+                before = s
+            if path is not None and before == b:
+                whole()
+            if paths:
+                out.append({"label": self.loop_name(l), "first": a, "last": b, "iterations": iterations,
+                            "instructions": inside, "paths": paths})
+        return out
+
+    def loop_branches(self, first, last):
+        # the conditional branches between two instructions: times executed, taken and mispredicted by
+        # the 2-bit counter of the simulator (at first, backward branches taken and forward ones not)
+        counters = {s: 3 if s in self.backward else 1 for s in self.branches}
+        missed = dict.fromkeys(self.branches, 0)
+        for s, _, _, taken in self.trace:
+            if taken is None or s not in counters:
+                continue
+            missed[s] += (counters[s] >= 2) != taken
+            counters[s] = min(3, counters[s] + 1) if taken else max(0, counters[s] - 1)
+        return [{"index": s, "executed": e, "taken": t, "missed": missed[s]}
+                for s, (e, t) in sorted(self.branches.items()) if first <= s <= last]
+
     # ---- data ----
     def _number(self, v, what):
         if isinstance(v, bool):

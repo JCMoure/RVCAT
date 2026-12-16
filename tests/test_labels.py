@@ -5,7 +5,7 @@ import re
 import unittest
 
 from RVCAT import functional as F
-from RVCAT.program import _program
+from RVCAT.program import Program, _program
 from RVCAT.scheduler import _scheduler
 
 ALU, LD, ST, FADD, BR = 0b11, 0b100, 0b1000, 0b10000, 0b100000
@@ -263,6 +263,74 @@ class LabelsTest(unittest.TestCase):
         self.assertGreater(with_pf['prefetch']['issued'], 10)        # 25 blocks, some dropped
         self.assertLess(with_pf['total_cycles'], without['total_cycles'])
         self.assertLess(run(chase, chain, 2)['prefetch']['issued'], 3)
+
+
+class StaticAnalysisTest(unittest.TestCase):
+    """The static analysis of the innermost loops, with the paths of the execution."""
+
+    def analyze(self, prog, N=400, **kw):
+        return json.loads(Program().get_performance_analysis({**process(prog, N), **kw}))
+
+    def chains(self, a):
+        return {(b['variable'], tuple(b['instructions'])): round(b['cycles'], 3) for b in a['Latency-Bounds']}
+
+    def test_inner_loop(self):
+        a = self.analyze(matrix(20, 8), 20)
+        self.assertEqual([(l['label'], l['first'], l['last'], l['iterations']) for l in a['Loops']], [('Lj', 3, 7, 160)])
+        self.assertEqual(self.chains(a), {('s', (4,)): 1, ('j', (5,)): 1})         # indices of the program
+        self.assertEqual(a['Throughput-Bounds'][0]['instructions'], [3, 4, 5, 6, 7])
+        self.assertEqual([b['index'] for b in a['Branches']], [7])
+        self.assertAlmostEqual(a['MispredictionsPerIter'], 1 / 8)                  # the exit of each row
+        self.assertEqual(a['OperationsPerIter'], 1)
+
+    def test_several_loops(self):
+        prog = program(UNROLLED, {'V': {'length': 'N', 'init': {'kind': 'range', 'start': 0, 'step': 1}}})
+        a = self.analyze(prog, 103)
+        self.assertEqual([l['label'] for l in a['Loops']], ['L4', 'L1'])
+        self.assertEqual((a['Loop'], a['OperationsPerIter'], a['LatencyTime']), (0, 4, 4))   # the longest one
+        a = self.analyze(prog, 103, loop=1)
+        self.assertEqual((a['Loop'], a['OperationsPerIter'], a['LatencyTime']), (1, 1, 1))
+        # with N = 3 the unrolled loop is not executed
+        self.assertEqual([l['label'] for l in self.analyze(prog, 3)['Loops']], ['L1'])
+
+    def test_if_else_counts_each_path(self):
+        # 3 of each 4 values go to Less: its chain counts 0.75, and the other one 0.25
+        prog = program(IF_ELSE, {'A': values([1, 1, 1, 9] * 50)}, {'T': 5})
+        a = self.analyze(prog, 200)
+        self.assertEqual(self.chains(a), {('i', (7,)): 1, ('lo', (6,)): 0.75, ('hi', (4,)): 0.25})
+        self.assertEqual(a['LatencyTime'], 1)
+        self.assertAlmostEqual(a['Throughput-Bounds'][0]['expected'], 0.75 * 7 + 0.25 * 8)
+
+    def test_a_chain_with_two_paths(self):
+        # p = L[p] or p = R[p]: every iteration waits for a load, whatever the path
+        tree = '''
+            p = 0
+      Loop: c = B[i]
+            if c go to Right
+            p = L[p]
+            go to Next
+     Right: p = R[p]
+      Next: i = i + 1
+            c = i < N
+            if c go to Loop
+        '''
+        n = {'length': 'N', 'init': {'kind': 'random', 'min': 0, 'max': 1}}
+        a = self.analyze(program(tree, {'B': n, 'L': n, 'R': n}), 100)
+        self.assertAlmostEqual(a['LatencyTime'], 4)
+        self.assertEqual({b['variable'] for b in a['Latency-Bounds'] if b['bottleneck']}, {'p'})
+
+    def test_exits_and_errors(self):
+        a = self.analyze(program(FIND, {'A': values(list(range(100)))}, {'key': 30}), 100)
+        self.assertEqual([round(w) for w in a['ExecProbability']], [0] + [1] * 7)
+        self.assertEqual([b['index'] for b in a['Branches']], [2, 5])              # the two exits
+        with self.assertRaises(ValueError):
+            self.analyze(program('go to L\nL: b = 1'), 1)
+
+    def test_graph(self):
+        g = Program().show_graphviz(process(matrix(5, 4), 5), 2, True, True, False, True)
+        self.assertIn('i1s3 [', g)
+        self.assertIn('i2s7 [', g)
+        self.assertNotIn('i1s0 [', g)
 
 
 if __name__ == '__main__':
