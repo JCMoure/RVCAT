@@ -249,6 +249,21 @@ class LabelsTest(unittest.TestCase):
         self.assertEqual([s['path'] for s in c['steps']], [[i, j] for i in range(3) for j in range(4)])
         self.assertEqual([s['elem'] for s in c['steps']], list(range(12)))
 
+    def test_hardware_prefetcher(self):
+        # it learns the stride of a LOAD from its addresses: a vector in order, not a linked list
+        def run(source, arrays, distance):
+            prog = program(source, arrays)
+            p = {**process(prog, 200, nBlocks=8), 'prefetchDistance': distance, 'mPenalty': 30}
+            return json.loads(_scheduler.get_results(p, 200))
+        walk = 'i = 0\nL: x = V[i]\ns = s + x\ni = i + 1\nc = i < N\nif c go to L'
+        chase = 'p = 0\nL: p = V[p]\nc = p != 0\nif c go to L'
+        ordered = {'V': {'length': 'N', 'init': {'kind': 'range', 'start': 0, 'step': 1}}}
+        chain = {'V': {'length': 'N', 'init': {'kind': 'permutation'}}}
+        without, with_pf = run(walk, ordered, 0), run(walk, ordered, 2)
+        self.assertGreater(with_pf['prefetch']['issued'], 10)        # 25 blocks, some dropped
+        self.assertLess(with_pf['total_cycles'], without['total_cycles'])
+        self.assertLess(run(chase, chain, 2)['prefetch']['issued'], 3)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -156,7 +156,7 @@ class Scheduler:
                         )
                         # prefetching: the stream of the LOAD goes on D blocks ahead (not the wrong path)
                         if instr.memory == 1 and not instr.wrong and instr.s_idx < len(_program.instruction_list):
-                            self.cache.prefetch(instr.memAddr, _program.instruction_list[instr.s_idx].byte_stride)
+                            self.cache.prefetch(instr.memAddr, self._stream_stride(instr, dynamic_idx))
                         if instr.wrong and instr.memory != 3:
                             kind = "reads" if instr.memory == 1 else "writes"
                             self.wp[kind] += 1
@@ -1104,6 +1104,28 @@ class Scheduler:
         self.speculation = "stall"
         # at the start, the branch of a loop (backward) is predicted taken, and the other ones not taken
         self.counters = {b: 3 if b in self.exec.backward else 1 for b in self.exec.branches}
+
+        self._find_streams()
+
+    def _find_streams(self):
+        # the hardware prefetcher of an executable program learns the stride of each LOAD from its
+        # addresses: a stream is a stride seen twice in a row (0: no stream, nothing is prefetched)
+        self.stream = {}
+        if self.prefetchDistance <= 0:
+            return
+        last = {}                                    # static LOAD: (last address, last stride)
+        for d, (s, _, addr, _) in enumerate(self.exec_trace):
+            if MEMORY_KIND.get(_program[s].oper) == 1:
+                before, stride = last.get(s, (None, None))
+                now = None if before is None else addr - before
+                self.stream[d] = now if now is not None and now == stride else 0
+                last[s] = (addr, now)
+
+    def _stream_stride(self, instr, dynamic_idx):
+        # the stride of the LOAD for the hardware prefetcher
+        if not self.dynamic or self.exec is None:
+            return _program.instruction_list[instr.s_idx].byte_stride
+        return self.stream.get(dynamic_idx, 0)
 
     def _outcome(self, b, k):
         # outcome (taken) of conditional branch b in iteration k
