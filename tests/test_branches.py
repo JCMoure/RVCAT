@@ -12,13 +12,13 @@ def I(text, type_, oper, size, destin, s1='', s2='', s3='', const='', lat=1, por
                 source3=s3, constant=const, stride=1, lanes=1, latency=lat, ports=ports, **kw)
 
 
-def f1(prob=0.5, mispredict=None, skip_load=False):
+def f1(prob=0.5, skip_load=False):
     # if (A[x] < B[x]) C[x] = A[x]   (optionally, a load of T only inside the conditional block)
     body = [I('a = A[x]', 'MEM', 'LOAD', 'word', 'a', 'x', 'A', lat=4, ports=LD),
             I('b = B[x]', 'MEM', 'LOAD', 'word', 'b', 'x', 'B', lat=4, ports=LD),
             I('t = a >= b', 'FLOAT', 'CMP', 'single', 't', 'a', 'b', lat=3, ports=FADD),
             I('if t skip 1', 'BRANCH', 'SKIP', '', '', 't', const='2' if skip_load else '1', ports=BR,
-              prob=prob, mispredict=mispredict)]
+              prob=prob)]
     if skip_load:
         body.append(I('a = T[x]', 'MEM', 'LOAD', 'word', 'a', 'x', 'T', lat=4, ports=LD))
     return body + [I('C[x] = a', 'MEM', 'STORE', 'word', '', 'a', 'C', 'x', ports=ST),
@@ -59,13 +59,15 @@ class StaticAnalysisTest(unittest.TestCase):
         self.assertEqual(alts, {(4, 0): 0.7, (0, 0): 0.3})
 
     def test_performance_analysis(self):
-        a = json.loads(Program().get_performance_analysis(process(f1(prob=0.4, mispredict=0.2))))
+        a = json.loads(Program().get_performance_analysis(process(f1(prob=0.4))))
         self.assertAlmostEqual(a['ExecProbability'][4], 0.6)
-        self.assertAlmostEqual(a['MispredictionsPerIter'], 0.2)
+        rate = Program.predictor_misprediction_rate(0.4)      # a 2-bit counter
+        self.assertTrue(0.4 < rate < 0.5)
+        self.assertAlmostEqual(a['MispredictionsPerIter'], rate)
         # cost of a misprediction: resolution (loads 4 + compare 3 + branch 1) + penalty 10
         self.assertEqual(a['Branches'][0]['resolution'], 8)
-        self.assertAlmostEqual(a['MispredictTime'], 0.2 * (8 + 10))
-        self.assertAlmostEqual(a['EstimatedTime'], a['BestTime'] + 3.6)
+        self.assertAlmostEqual(a['MispredictTime'], rate * (8 + 10))
+        self.assertAlmostEqual(a['EstimatedTime'], a['BestTime'] + rate * 18)
         # throughput: expected instructions (the store runs with probability 0.6), and range
         dispatch = a['Throughput-Bounds'][0]
         self.assertAlmostEqual(dispatch['expected'], 7.6)
@@ -101,42 +103,43 @@ class MaskedStoreTest(unittest.TestCase):
 
 class DynamicSimulationTest(unittest.TestCase):
 
-    def test_no_mispredictions_with_rate_zero(self):
-        r = results(f1(prob=0.5, mispredict=0.0))
-        self.assertEqual(r['branch']['mispredictions'], 0)
+    def test_instructions_of_the_iterations(self):
+        r = results(f1(prob=0.0))                  # (always the same outcome)
+        self.assertLessEqual(r['branch']['mispredictions'], 1)
+        r = results(f1(prob=0.5))
         self.assertEqual(r['total_iterations'], 400)
         # store executed in about half of the iterations: 7 or 8 instructions per iteration
         self.assertTrue(7 * 400 < r['total_instructions'] < 8 * 400)
 
     def test_mispredictions_cost_cycles_and_are_reproducible(self):
-        base = results(f1(prob=0.5, mispredict=0.0))
-        slow = results(f1(prob=0.5, mispredict=0.3))
-        again = results(f1(prob=0.5, mispredict=0.3))
+        base = results(f1(prob=0.0))
+        slow = results(f1(prob=0.5))
+        again = results(f1(prob=0.5))
         self.assertEqual(slow, again)
-        self.assertAlmostEqual(slow['branch']['mispredictions_per_iteration'], 0.3, delta=0.06)
-        self.assertGreater(slow['total_cycles'], base['total_cycles'] + 0.3 * 400 * 10 * 0.8)
+        self.assertAlmostEqual(slow['branch']['mispredictions_per_iteration'], 0.5, delta=0.08)
+        self.assertGreater(slow['total_cycles'], base['total_cycles'] + 0.4 * 400 * 10 * 0.8)
 
-    def test_predictor_when_no_rate_is_given(self):
-        r = results(f1(prob=0.95, mispredict=None))
+    def test_predictable_branch(self):
+        r = results(f1(prob=0.95))
         self.assertLess(r['branch']['mispredictions_per_iteration'], 0.15)
 
     def test_wrong_path_executes_and_is_squashed(self):
-        stall = results(f1(mispredict=0.3), speculation='stall', nBlocks=4)
-        wrong = results(f1(mispredict=0.3), speculation='wrong-path', nBlocks=4)
+        stall = results(f1(), speculation='stall', nBlocks=4)
+        wrong = results(f1(), speculation='wrong-path', nBlocks=4)
         self.assertEqual(stall['branch']['wrong_path_dispatched'], 0)
         self.assertGreater(wrong['branch']['wrong_path_dispatched'], 0)
         self.assertGreater(wrong['branch']['wrong_path_reads'], 0)
         self.assertEqual(wrong['total_instructions'], stall['total_instructions'])
 
     def test_wrong_path_cache_effects(self):
-        prog = f1(prob=0.5, mispredict=0.3, skip_load=True)
+        prog = f1(prob=0.5, skip_load=True)
         stall = results(prog, speculation='stall', nBlocks=16)
         wrong = results(prog, speculation='wrong-path', nBlocks=16)
         self.assertGreater(wrong['branch']['wrong_path_read_misses'], 0)
         self.assertNotEqual(wrong['read_misses'], stall['read_misses'])
 
     def test_timeline_rows_and_graph(self):
-        t = json.loads(_scheduler.get_timeline(process(f1(mispredict=0.5), speculation='wrong-path'), 3, 30))
+        t = json.loads(_scheduler.get_timeline(process(f1(), speculation='wrong-path'), 3, 30))
         rows = t['instructions']
         self.assertEqual(t['critical_path_graph']['node_count'], 3 * len(rows))
         self.assertTrue(any(r[7]['wrong'] and r[4].endswith('x') for r in rows))

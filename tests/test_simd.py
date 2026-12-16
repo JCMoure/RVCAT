@@ -53,7 +53,7 @@ def run(source, N=8, **kw):
 
 
 FLOATS = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8]
-V = dict(arrays={'V': values(FLOATS)}, declarations=[var('V')] + [var(x) for x in ('x', 'y', 'z', 's', 'h')])
+V = dict(arrays={'V': values(FLOATS)}, declarations=[var('V')] + [var(x) for x in ('x', 'y', 'z', 's', 'h', 'l')])
 
 SCALAR = '''
         s = 0.0
@@ -72,7 +72,10 @@ SIMD = '''
         i = i + 4
         c = i < N
         if c go to Loop {S=4}
-        s = sum(v[0:3])
+        h[0:1] = permute(v[0:3], [2, 3])
+        l[0:1] = v[0:1] + h[0:1]
+        h[0:1] = shuffle(l[0:1], [1, 0])
+        s = l[0] + h[0]
 '''
 
 
@@ -91,22 +94,33 @@ class VectorTest(unittest.TestCase):
         self.assertEqual(m.regs['y'], (2.0,) * 4)
         self.assertEqual(m.regs['z'], tuple(single(single(v) * 2 + 2) for v in FLOATS[:4]))
 
-    def test_shuffle_and_reductions(self):
+    def test_shuffle_and_permute(self):
         m = run('''x[0:3] = V[0:3]
                    y[0:3] = V[4:7]
                    z[0:3] = shuffle(x[0:3], y[0:3], [0, 4, 1, 5])
-                   h[0:1] = permute(x[0:3], [2, 3])
-                   s = max(y[0:3])''', **V)
+                   h[0:1] = permute(x[0:3], [2, 3])''', **V)
         self.assertEqual(m.regs['z'], tuple(single(FLOATS[i]) for i in (0, 4, 1, 5)))
         self.assertEqual(m.regs['h'], tuple(single(v) for v in FLOATS[2:4]))
-        self.assertEqual(m.regs['s'], single(0.8))
 
-    def test_sum_goes_by_pairs(self):
-        big = [1e8, 1.0, -1e8, 1.0]
-        m = run('x[0:3] = V[0:3]\ns = sum(x[0:3])', N=4, arrays={'V': values(big)}, declarations=V['declarations'])
-        self.assertEqual(m.regs['s'], 0.0)                      # (1e8 + 1) + (-1e8 + 1), in single
+    def test_horizontal_sum(self):
+        big = [1e8, -1e8, 1.0, 1.0]
+        m = run('''x[0:3] = V[0:3]
+                   h[0:1] = permute(x[0:3], [2, 3])
+                   l[0:1] = x[0:1] + h[0:1]
+                   h[0:1] = shuffle(l[0:1], [1, 0])
+                   s = l[0] + h[0]''', N=4, arrays={'V': values(big)}, declarations=V['declarations'])
+        self.assertEqual(m.regs['s'], 0.0)                      # (1e8 + 1) + (-1e8 + 1), in single: the low half plus the high one
         m = run(SCALAR, N=4, arrays={'V': values(big)}, declarations=V['declarations'])
-        self.assertEqual(m.regs['s'], 1.0)
+        self.assertEqual(m.regs['s'], 2.0)
+
+    def test_lane_0_is_a_scalar(self):
+        a = dict(arrays={'A': values([5, 1, 7, 2])}, declarations=[var(n, 'INT', 'word') for n in 'xky'])
+        m = run('x[0:3] = A[0:3]\nk = x[0]\ny = k + 1', **a)
+        self.assertEqual((m.regs['k'], m.regs['y'], m.reads[1]), (5, 6, ['x']))
+        for source, message in [('x[0:3] = A[0:3]\nk = x[0] + 1', 'move first the lane'), ('x[0:3] = A[0:3]\nk = x[1]', 'only the lane 0')]:
+            with self.subTest(source), self.assertRaises(F.ExecError) as e:
+                run(source, **a)
+            self.assertIn(message, str(e.exception))
 
     def test_masks(self):
         a = dict(arrays={'A': values([5, 1, 7, 2]), 'C': values([0, 0, 0, 0])}, declarations=[var('y', 'INT', 'word')])
@@ -143,7 +157,8 @@ class VectorTest(unittest.TestCase):
                                 ('x[0:3] = shuffle(y[0:3], [0, 1, 2, 4])', 'from 0 to 3'),
                                 ('x[0:3] = V[0:3]\ns = x + 1', 'x is a vector register'),
                                 ('x[0:3] = V[0:3]\ns = x[0:3] + 1', 'not a vector register'),
-                                ('x[0:3] = V[0:3]\ns = sum(h)', 'needs the lanes')]:
+                                ('x[0:3] = V[0:3]\ns = any(h)', 'needs the lanes'),
+                                ('x[0:3] = V[0:3]\ns = sum(x[0:3])', 'no instruction that combines')]:
             with self.subTest(source), self.assertRaises(F.ExecError) as e:
                 run(source, **V)
             self.assertIn(message, str(e.exception))

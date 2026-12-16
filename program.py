@@ -36,7 +36,6 @@ class Instruction:
         self.addr     = 0    # value initialized when program is loaded
         self.byte_stride = 4 # value initialized when program is loaded
         self.prob     = 0.5  # conditional branch ("if c skip k"): probability of being taken
-        self.mispredict = None # conditional branch: misprediction rate (None: 2-bit predictor)
         # binary search (access "search"): the element probed in each iteration depends on the key
         # searched in each call; a PREFETCH requests the probe "ahead" iterations later, following
         # "path" (L: the key is in the lower half, R: in the upper half) in the iterations between
@@ -62,7 +61,6 @@ class Instruction:
         instr.addr       = data.get("addr", 0)
         instr.byte_stride= data.get("byte_stride", 4)
         instr.prob       = _fraction(data.get("prob"), 0.5)
-        instr.mispredict = _fraction(data.get("mispredict"), None)
         instr.access     = data.get("access", "") or ""
         instr.ahead      = int(data.get("ahead", 0) or 0)
         instr.path       = data.get("path", "") or ""
@@ -90,7 +88,6 @@ class Instruction:
             "addr":     self.addr,
             "byte_stride": self.byte_stride,
             "prob":     self.prob,
-            "mispredict": self.mispredict,
             "access":   self.access,
             "ahead":    self.ahead,
             "path":     self.path,
@@ -1365,13 +1362,12 @@ class Program:
             rows, mispredictions, mispredict_time = [], 0.0, 0.0
             for i, k in branches:
                 inst = self.instruction_list[i]
-                estimated = inst.mispredict is None
-                rate = self.predictor_misprediction_rate(inst.prob) if estimated else inst.mispredict
+                rate = self.predictor_misprediction_rate(inst.prob)
                 resolution = self.resolution_latency(i)
                 mispredictions  += weights[i] * rate
                 mispredict_time += weights[i] * rate * (resolution + process.bPenalty)
                 rows.append({"index": i, "skip": k, "prob": inst.prob, "mispredict": rate,
-                             "estimated": estimated, "exec_prob": weights[i], "resolution": resolution,
+                             "estimated": True, "exec_prob": weights[i], "resolution": resolution,
                              "cost": resolution + process.bPenalty})
             analysis["Branches"] = rows
             analysis["ExecProbability"] = weights

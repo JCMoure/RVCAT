@@ -9,7 +9,8 @@
 # Scalar and vector instructions, 1D and 2D arrays (2D stored by rows), indexes in elements. A vector
 # register is a tuple with the values of its lanes: "x[0:7] = y[0:7] + z[0:7]" (a scalar operand is the
 # same value in all the lanes), "x[0:7] = A[i:i+7]", "x[0:3] = shuffle(y[0:3], z[0:3], [0, 4, 1, 5])",
-# "s = sum(x[0:7])", "C[i:i+7] = x[0:7] if m[0:7]". Two ways to write the control flow, which cannot be mixed in a program:
+# "C[i:i+7] = x[0:7] if m[0:7]". Its lane 0 can be used as a scalar, "s = x[0] + y[0]": there is no
+# instruction that adds all the lanes, which are added with shuffles and additions. Two ways to write the control flow, which cannot be mixed in a program:
 #   - a list of instructions with labels: "go to L" (always) and "if c go to L" (c: a variable). It
 #     starts at the first instruction and ends after the last one, or with a branch to "end". A loop
 #     is a backward branch: each one counts S operations (its "stride") every time it is executed;
@@ -49,7 +50,7 @@ ALIGN       = 64            # the base address of each array is a multiple of th
 SIZES       = {"byte": 1, "half": 2, "word": 4, "long": 8, "single": 4, "double": 8}
 INT_FUNCS   = {"byte": 1, "half": 2, "word": 4, "long": 8}
 FLOAT_FUNCS = {"single": 4, "double": 8}
-REDUCTIONS  = ("sum", "min", "max")             # a scalar from the lanes of a vector register
+REDUCTIONS  = ("sum", "min", "max")             # they are not instructions (see Compiler.call)
 MASK_TESTS  = {"any": any, "all": all, "none": lambda lanes: not any(lanes)}
 LANES       = re.compile(r"^([A-Za-z_]\w*)\s*\[\s*(\d+)\s*:\s*(\d+)\s*\]$")     # x[0:7]
 TOLERANCE   = {4: 1e-5, 8: 1e-10}               # relative, for the FLOAT results of two versions
@@ -185,6 +186,7 @@ class Compiler:
             tree = ast.parse(_python_source(text), mode="eval")
         except SyntaxError:
             raise ExecError(f"{self.where}: the expression '{text}' is not understood")
+        self.alone = tree.body                   # "k = x[0]": a move from a vector register
         return self.node(tree.body)
 
     def node(self, n):
@@ -243,16 +245,23 @@ class Compiler:
         if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in ("shuffle", "permute"):
             return self.shuffle(n)
         if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and len(n.args) == 1 and not n.keywords:
-            arg = n.args[0]
-            self.reduced = arg.value.id if isinstance(arg, ast.Subscript) and isinstance(arg.value, ast.Name) else None
-            return self.call(n.func.id, self.node(arg))
+            return self.call(n.func.id, self.node(n.args[0]))
         raise ExecError(f"{where}: this expression cannot be executed")
 
     def lanes_of(self, n):
-        # x[0:7]: lanes of a vector register
+        # x[0:7]: lanes of a vector register; x[0]: its lane 0, a scalar
         m, where, name = self.m, self.where, n.value.id
         if name in m.arrays:
             raise ExecError(f"{where}: an element of an array is only read by a load, x = {name}[i]")
+        if name in m.lanes and isinstance(n.slice, ast.Constant) and isinstance(n.slice.value, int):
+            # a FLOAT scalar is the lane 0 of its register; the INT scalars are in other registers
+            if n.slice.value != 0:
+                raise ExecError(f"{where}: only the lane 0 of {name} can be used as a scalar: move the lane with a shuffle or a permute")
+            t = m.types.get(name)
+            if t is not None and t.kind == "INT" and n is not self.alone:
+                raise ExecError(f"{where}: move first the lane to a scalar register: k = {name}[0]")
+            m.used_registers.add(name)
+            return lambda regs: regs[name][0]
         lo, hi = (getattr(x, "value", None) for x in (n.slice.lower, n.slice.upper)) if isinstance(n.slice, ast.Slice) else (None, None)
         if not isinstance(lo, int) or not isinstance(hi, int) or hi < lo:
             raise ExecError(f"{where}: the lanes of {name} are written as {name}[0:3]")
@@ -341,20 +350,15 @@ class Compiler:
 
     def call(self, name, a):
         where = self.where
-        if name in REDUCTIONS or name in MASK_TESTS:
+        if name in REDUCTIONS:
+            raise ExecError(f"{where}: there is no instruction that combines all the lanes ({name}): write its steps, "
+                            "e.g. h[0:1] = permute(x[0:3], [2, 3]), l[0:1] = x[0:1] + h[0:1], h[0:1] = shuffle(l[0:1], [1, 0]), s = l[0] + h[0]")
+        if name in MASK_TESTS:
             def f(regs):
                 v = a(regs)
                 if not isinstance(v, tuple):
                     raise ExecError(f"{where}: {name} needs the lanes of a vector register, e.g. {name}(x[0:3])")
-                if name in MASK_TESTS:
-                    return int(MASK_TESTS[name](v))
-                # two by two, as the processors do: (0+1) + (2+3). Each sum is rounded to the type of the register
-                t = self.m.types.get(self.reduced)
-                while len(v) > 1:
-                    v = [pair[0] if len(pair) == 1 else
-                         {"sum": lambda x, y: fit(x + y, t, where) if t else x + y, "min": min, "max": max}[name](*pair)
-                         for pair in (v[k:k + 2] for k in range(0, len(v), 2))]
-                return v[0]
+                return int(MASK_TESTS[name](v))
             return f
         if name in FLOAT_FUNCS:
             single = FLOAT_FUNCS[name] == 4
@@ -538,15 +542,19 @@ class Machine:
         # outermost to the innermost (from 0): [2, 5] is the iteration 5 of the inner loop, in the 2 of the outer
         count, before = [0] * len(self.loops), -1
         for s, *_ in self.trace[:n]:
-            again = self.backward.get(before) if s <= before else None
-            for l in self.inside[s]:
-                first, last = self.loops[l]
-                if not first <= before <= last:
-                    count[l] = 0
-                elif again == first:
-                    count[l] += 1
-            yield [count[l] for l in self.inside[s]]
+            yield self.advance_path(count, before, s)
             before = s
+
+    def advance_path(self, count, before, s):
+        # count: the iteration of every loop, updated when instruction s is executed after `before`
+        again = self.backward.get(before) if s <= before else None
+        for l in self.inside[s]:
+            first, last = self.loops[l]
+            if not first <= before <= last:
+                count[l] = 0
+            elif again == first:
+                count[l] += 1
+        return [count[l] for l in self.inside[s]]
 
     # ---- the innermost loops, for the static analysis ----
     def innermost_loops(self):
@@ -998,23 +1006,38 @@ class Machine:
         # (w: not for stores, branches and prefetches; e: the element of a memory access)
         regs = dict(self.regs0)
         for (s, k, addr, taken), value in zip(self.trace[:n], self.values):
-            op = self.code[s]
-            out = {"r": [[v, js(regs.get(v, 0))] for v in self.reads[s]]}
-            if addr >= 0 or op[0] == "prefetch":
-                arr = op[2] if op[0] == "load" else op[1]
-                e = (addr - arr.base) // arr.type.size
-                last = op[0] != "prefetch" and op[3 if op[0] == "load" else 2][1]
-                n_ = (op[4][1] - op[4][0] + 1 if op[0] == "load" else len(value)) if last else 1
-                row, e = ("", e) if len(arr.dims) == 1 else (f"[{e // arr.dims[1]}]", e % arr.dims[1])
-                out["e"] = f"{arr.name}{row}[{e}:{e + n_ - 1}]" if n_ > 1 else f"{arr.name}{row}[{e}]"
-            if op[0] in ("op", "load"):
-                regs[op[1]] = value
-                out["w"] = [op[1], js(value)]
-            elif op[0] == "store":
-                out["v"] = js(value)
-            elif taken is not None:
-                out["t"] = taken
-            yield out
+            yield self._step(regs, s, addr, taken, value)
+            if self.code[s][0] in ("op", "load"):
+                regs[self.code[s][1]] = value
+
+    def _step(self, regs, s, addr, taken, value):
+        # (regs: before the instruction)
+        op = self.code[s]
+        out = {"r": [[v, js(regs.get(v, 0))] for v in self.reads[s]]}
+        if addr >= 0 or op[0] == "prefetch":
+            arr = op[2] if op[0] == "load" else op[1]
+            e = (addr - arr.base) // arr.type.size
+            last = op[0] != "prefetch" and op[3 if op[0] == "load" else 2][1]
+            n_ = (op[4][1] - op[4][0] + 1 if op[0] == "load" else len(value)) if last else 1
+            row, e = ("", e) if len(arr.dims) == 1 else (f"[{e // arr.dims[1]}]", e % arr.dims[1])
+            out["e"] = f"{arr.name}{row}[{e}:{e + n_ - 1}]" if n_ > 1 else f"{arr.name}{row}[{e}]"
+        if op[0] in ("op", "load"):
+            out["w"] = [op[1], js(value)]
+        elif op[0] == "store":
+            out["v"] = js(value)
+        elif taken is not None:
+            out["t"] = taken
+        return out
+
+    def mispredicted_path(self, s, taken):
+        # the instruction that a mispredicted branch s leads to (taken: its real outcome)
+        op = self.code[s]
+        if taken:
+            return s + 1
+        return 0 if op[0] == "loop" else s + 1 + op[2] if op[0] == "skip" else op[2]
+
+    def speculation(self):
+        return Speculation(self)
 
     # ---- the state, for the web ----
     def state_json(self, max_elements=64):
@@ -1039,6 +1062,98 @@ def js(v):
     if isinstance(v, tuple):
         return [js(x) for x in v]
     return v if not isinstance(v, float) or math.isfinite(v) else ("NaN" if v != v else ("inf" if v > 0 else "-inf"))
+
+
+class Speculation:
+    # The wrong path of an executable program. The state (registers and memory) of the correct path
+    # follows its trace, instruction by instruction as they are dispatched (advance); after a
+    # mispredicted branch, start() makes a copy of it, and step() executes there the instructions of the
+    # wrong path. It changes neither the results of the program nor the state of the correct path.
+    # An access out of its array reads 0, and an impossible operation gives 0: a processor finds out that
+    # the path was wrong before the error.
+    def __init__(self, machine):
+        self.m = machine
+        self.regs = dict(machine.regs0)
+        self.memory = {name: list(v) for name, v in machine.memory0.items()}
+        self.wrong_regs, self.written = None, None
+
+    def advance(self, t):
+        s, _, addr, _ = self.m.trace[t]
+        op, value = self.m.code[s], self.m.values[t]
+        if op[0] in ("op", "load"):
+            self.regs[op[1]] = value
+        elif op[0] == "store":
+            arr = op[1]
+            e = (addr - arr.base) // arr.type.size
+            for i, v in enumerate(value if isinstance(value, tuple) else (value,)):
+                if v is not None:
+                    self.memory[arr.name][e + i] = v
+
+    def start(self):
+        self.wrong_regs, self.written = dict(self.regs), {}      # written: (array, element) -> value
+
+    def _read(self, arr, e):
+        if not 0 <= e < len(arr.values):
+            return 0.0 if arr.type.kind == "FLOAT" else 0
+        return self.written.get((arr.name, e), self.memory[arr.name][e])
+
+    def step(self, s, predict):
+        # executes instruction s: (address or -1, taken or None, the next instruction, what it reads and
+        # gives). predict(s): the direction of a conditional branch; the wrong path follows the prediction
+        m, regs = self.m, self.wrong_regs
+        op = m.code[s]
+        kind, where = op[0], op[-1]
+        before, final = dict(regs), m.regs
+        addr, taken, value, nxt = -1, None, None, s + 1
+        m.regs = regs                                            # (the methods of the machine use its registers)
+        try:
+            if kind in ("load", "store", "prefetch"):
+                arr = op[2] if kind == "load" else op[1]
+                index = op[3] if kind == "load" else op[2]
+                fns, last = index if kind != "prefetch" else (index, None)
+                try:
+                    e, addr = m.address(arr, fns, where, check=False)
+                    n_ = 1 if last is None else max(1, m.address(arr, [*fns[:-1], last], where, check=False)[0] - e + 1)
+                except (ExecError, ArithmeticError, TypeError, ValueError):
+                    e, addr, n_ = 0, arr.base, 1
+                if addr < 0:                                     # (before the first array)
+                    e, addr = 0, arr.base
+            if kind == "op" or kind == "load":
+                dest, lanes = op[1], op[3] if kind == "op" else op[4]
+                try:
+                    if kind == "op":
+                        value = op[2](regs)
+                    else:
+                        value = self._read(arr, e) if last is None else tuple(self._read(arr, e + i) for i in range(n_))
+                    value = m._write(dest, value, lanes, where)
+                except (ExecError, ArithmeticError, TypeError, ValueError):
+                    value = m._write(dest, 0.0 if m.types[dest].kind == "FLOAT" else 0, lanes, where)
+            elif kind == "store":
+                try:
+                    value = fit(op[3](regs), arr.type, where)
+                    if last is not None:
+                        value = value if isinstance(value, tuple) else (value,) * n_
+                        on = (1,) * n_ if op[4] is None else op[4](regs)
+                        value = tuple(x if m_ else None for x, m_ in zip(value, on))
+                except (ExecError, ArithmeticError, TypeError, ValueError):
+                    zero = 0.0 if arr.type.kind == "FLOAT" else 0
+                    value = zero if last is None else (zero,) * n_
+                for i, v in enumerate(value if isinstance(value, tuple) else (value,)):
+                    if v is not None:
+                        self.written[arr.name, e + i] = v
+            elif kind == "branch":
+                taken = True if op[1] is None else predict(s)
+                if taken:
+                    nxt = op[2]
+            elif kind == "skip":
+                taken = predict(s)
+                nxt = s + 1 + op[2] * taken
+            elif kind == "loop":
+                taken = predict(s)
+                nxt = 0 if taken else len(m.code)
+        finally:
+            m.regs = final
+        return addr, taken, nxt, m._step(before, s, addr, taken, value)
 
 
 def _sources_of(text):

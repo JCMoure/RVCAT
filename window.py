@@ -58,6 +58,9 @@ class InstrInstance:
         self.waiters  = None    # instructions waiting for the result of this one (they are woken up)
         self.recheck  = True    # some producer finished: check the producers again
         self.squashed_cycle = None
+        self.eliminated = False # a register copy (MOVE), done by the renaming at dispatch
+        self.copied   = None    # (a copy) the producer of its value
+        self.step     = None    # (executable programs) its position in the trace, or on the wrong path what it reads and gives
         self.miss2 = False          # a secondary miss (its block was already requested)
         self.shown2 = False         # (it has shown its 2: from then on, :)
         self.pf_cancelled = False   # a PREFETCH cancelled (True: in the cycle it happens, for the timeline)

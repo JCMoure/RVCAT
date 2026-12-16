@@ -1023,6 +1023,8 @@ class Scheduler:
     #     fixed seed from its probability of being taken (reproducible);
     #   - a branch is mispredicted with its given rate, or else by a 2-bit saturating counter;
     #   - producers are found by renaming at dispatch (table variable -> last producer);
+    #   - a register copy "x = y" (operation MOVE) is eliminated there: x gets the producer of y, so the
+    #     copy has no latency and takes no port; it is dispatched, takes an entry of the ROB and retires;
     #   - memory addresses are computed from the iteration of each instruction;
     #   - after a misprediction, the simulation option "speculation" chooses:
     #       stall:      dispatch stops until the branch resolves, plus bPenalty cycles;
@@ -1047,7 +1049,8 @@ class Scheduler:
         self.n_epi = len(_program.epilogue)
         self.exit_mispredictions = 0
         self.dynamic = bool(branches) or self.reps > 1 or self.n_epi > 0 or process.forceDynamic \
-                       or process.data is not None
+                       or process.data is not None \
+                       or any(i.oper == "MOVE" for i in _program.instruction_list)
         if not self.dynamic:
             return
         # the exit of each call is a mispredicted branch (with repetitions, or a block after the loop)
@@ -1077,7 +1080,6 @@ class Scheduler:
         self.last_squashed= []
         self.outcomes     = {b: [] for b in self.skips}
         self.rngs         = {b: random.Random(1000 + 7919 * b) for b in self.skips}
-        self.mrngs        = {b: random.Random(5000 + 104729 * b) for b in self.skips}
         self.counters     = {b: 1 for b in self.skips}
         self.predictions  = {}      # branch -> [[counter before the prediction, taken], ...]
         self.mispredictions = 0
@@ -1090,8 +1092,10 @@ class Scheduler:
     # ==============================================================================================
     # Executable programs (with initial data): the functional execution gives the correct path, with
     # the address of each access and the outcome of each branch; dispatch follows it. Every branch,
-    # also the one of the loop, is predicted by a 2-bit saturating counter. A mispredicted branch
-    # stops dispatch until it resolves, plus bPenalty cycles (the wrong path comes in a later phase).
+    # also the one of the loop, is predicted by a 2-bit saturating counter. After a misprediction, dispatch
+    # stops until the branch resolves (stall), or goes on along the wrong path, executed with a copy of
+    # the registers and the memory (functional.Speculation). The wrong path follows the predictions of its
+    # branches, which neither change the counters nor are resolved before the first one.
     # ==============================================================================================
     def _setup_executable(self, process):
         self.exec = functional.execute(process.program_json(), process.Nloop)
@@ -1101,7 +1105,7 @@ class Scheduler:
         self.reps = 1
         self.exit_mispredict = False
         self.iterations = self.iters_rep = max(1, self.exec.iterations)
-        self.speculation = "stall"
+        self.state = self.exec.speculation() if self.speculation == "wrong-path" else None
         # at the start, the branch of a loop (backward) is predicted taken, and the other ones not taken
         self.counters = {b: 3 if b in self.exec.backward else 1 for b in self.exec.branches}
 
@@ -1125,7 +1129,7 @@ class Scheduler:
         # the stride of the LOAD for the hardware prefetcher
         if not self.dynamic or self.exec is None:
             return _program.instruction_list[instr.s_idx].byte_stride
-        return self.stream.get(dynamic_idx, 0)
+        return self.stream.get(instr.step, 0)
 
     def _outcome(self, b, k):
         # outcome (taken) of conditional branch b in iteration k
@@ -1135,17 +1139,29 @@ class Scheduler:
         return seq[k]
 
     def _mispredicted(self, b, taken, inst):
-        rate = None if self.exec is not None else _program.instruction_list[b].mispredict
-        if rate is not None:
-            return self.mrngs[b].random() < rate
         counter = self.counters[b]                  # 2-bit saturating counter
         self.counters[b] = min(3, counter + 1) if taken else max(0, counter - 1)
         inst.prediction = [counter, taken]
         self.predictions.setdefault(b, []).append(inst.prediction)
         return (counter >= 2) != taken
 
+    def _rename(self, inst, instr, s):
+        # the producers of an instruction, and the new producer of its destination
+        inst.deps = [self.rename[v] for v in self.sources[s] if v in self.rename]
+        if instr.oper == "MOVE":                  # x = y: the producer of y is now the one of x
+            inst.eliminated = True
+            inst.copied, inst.deps = inst.deps, []
+            inst.state = InstrState.WRITE_BACK    # (nothing to execute: it only waits to retire)
+            producer = self.rename.get(instr.source1)
+            if producer is None:
+                self.rename.pop(instr.destin, None)
+            else:
+                self.rename[instr.destin] = producer
+        elif instr.destin:
+            self.rename[instr.destin] = inst.d_idx
+
     def _dispatch_executable(self):
-        # dispatch along the trace of the functional execution (the correct path)
+        # dispatch along the trace of the functional execution (the correct path), or along the wrong one
         dw = self.dispWidth
         stop = None
         trace = self.exec_trace
@@ -1153,7 +1169,14 @@ class Scheduler:
             if self.cycles < self.stall_until or self.blocked_by is not None:
                 stop = "branch" if self.blocked_by is None else "branch-wait"
                 break
-            s, k, addr, taken = trace[self.tpos]
+            wrong = self.wrong_cursor is not None
+            if wrong:
+                k, s = self.wrong_cursor
+                if s >= self.num_instr:            # the wrong path leaves the program
+                    stop = "other"
+                    break
+            else:
+                s, k, addr, taken = trace[self.tpos]
             instr = _program[s]
             if self._sb_full(instr):
                 self.sb_full_cycles += 1
@@ -1164,19 +1187,28 @@ class Scheduler:
                 mem = MEMORY_KIND.get(instr.oper, 2)
                 if mem == 2 and self.cache is not None:
                     self.sb_stores += 1
+            if wrong:
+                addr, taken, nxt, step = self.state.step(s, lambda b: self.counters.get(b, 1) >= 2)
+                self.wrong_cursor = (k + (nxt <= s), nxt)
+                self.wp["dispatched"] += 1
             else:
+                step = self.tpos
+                if self.state is not None:
+                    self.state.advance(step)
+            if not mem:
                 addr = -1
             d = self.next_d
             self.next_d += 1
             self.window.push(self.cycles, d, s, mem, addr)
             inst = self.window.last_pushed()
             inst.iteration = k
-            inst.wrong     = False
-            inst.deps      = [self.rename[v] for v in self.sources[s] if v in self.rename]
+            inst.wrong     = wrong
+            inst.step      = step
+            self._rename(inst, instr, s)
             self.rows.append(inst)
-            if instr.destin:
-                self.rename[instr.destin] = d
             dw -= 1
+            if wrong:
+                continue
             self.tpos += 1
             if self.tpos >= len(trace):
                 self.dispatch_done = True
@@ -1189,7 +1221,12 @@ class Scheduler:
                     if s in self.exec.backward and not taken:
                         self.exit_mispredictions += 1
                     if not self.dispatch_done:
-                        self.blocked_by = d
+                        if self.state is not None:
+                            self.state.start()
+                            at = self.exec.mispredicted_path(s, taken)
+                            self.wrong_cursor = (k + (at <= s), at)
+                        else:
+                            self.blocked_by = d
         if self.dispatch_stalls is not None and not self.dispatch_done:
             self._note_dispatch_stall(stop, dw, self.next_d - 1)
         self.cycles += 1
@@ -1236,12 +1273,10 @@ class Scheduler:
             inst = self.window.last_pushed()
             inst.iteration = k
             inst.wrong     = wrong
-            inst.deps      = [self.rename[v] for v in self.sources[s] if v in self.rename]
+            self._rename(inst, instr, s)
             self.rows.append(inst)
             if wrong:
                 self.wp["dispatched"] += 1
-            if instr.destin:
-                self.rename[instr.destin] = d
             dw -= 1
 
             if s in self.skips:
@@ -1321,7 +1356,7 @@ class Scheduler:
             r.squashed_cycle = self.cycles
             if r.memory == 2 and self.cache is not None:
                 self.sb_stores -= 1
-            if r.state != InstrState.DISPATCH:
+            if r.state != InstrState.DISPATCH and not r.eliminated:
                 self.wp["executed"] += 1
             if self.cache is not None:
                 self.cache.cancel(r.d_idx)
@@ -1362,7 +1397,7 @@ class Scheduler:
         position = {r.d_idx: i for i, r in enumerate(rows)}
         return [{"correct": not r.wrong,
                  "deps": [position[d] for d in (r.deps or []) if d in position],
-                 "disp": getattr(r, "disp_lat", 0), "exec": r.exec_lat, "ret": getattr(r, "ret_lat", 0)}
+                 "disp": getattr(r, "disp_lat", 0), "exec": -1 if r.eliminated else r.exec_lat, "ret": getattr(r, "ret_lat", 0)}
                 for r in rows]
 
     def _results_dynamic(self, ports):
@@ -1478,9 +1513,18 @@ class Scheduler:
     def _row_values(self, rows):
         if self.exec is None or not rows:
             return {}
-        steps = list(self.exec.steps(max(rows) + 1))
-        paths = list(self.exec.paths(max(rows) + 1))       # the iteration of each loop around the instruction
-        return {"paths": [paths[d] for d in rows], "values": [steps[d] for d in rows], "value_types": self.exec.register_types(),
+        steps = list(self.exec.steps(max((r.step for r in rows if not r.wrong), default=-1) + 1))
+        # paths: the iteration of each loop around the instruction (the wrong path, from its branch on)
+        paths, count, before, wrong = [], [0] * len(self.exec.loops), -1, None
+        for r in rows:
+            if r.wrong:
+                wrong = wrong or (list(count), before)
+                paths.append(self.exec.advance_path(wrong[0], wrong[1], r.s_idx))
+                wrong = (wrong[0], r.s_idx)
+            else:
+                paths.append(self.exec.advance_path(count, before, r.s_idx))
+                before, wrong = r.s_idx, None
+        return {"paths": paths, "values": [r.step if r.wrong else steps[r.step] for r in rows], "value_types": self.exec.register_types(),
                 "array_types": {a.name: repr(a.type) for a in self.exec.arrays.values()}}
 
     def _timeline_dynamic(self, ports, nret):
@@ -1611,6 +1655,7 @@ class Scheduler:
             instructions.append([r.iteration, r.s_idx, cycles[0][0] - 1, r.port_used, text, critical,
                                  r.memAddr, {"wrong": r.wrong, "mispredicted": r.mispredicted,
                                              "rep": r.iteration // self.iters_rep if self.reps > 1 else 0,
+                                             **({"eliminated": True} if r.eliminated else {}),
                                              **({"prediction": r.prediction} if r.prediction else {})}])
 
         timelineJson = {
@@ -1620,10 +1665,10 @@ class Scheduler:
             "critical_path_graph": ex.serialize_execution_graph(ExecGraph, len(rows)),
             "wait_details": self.wait_details,
             # the instructions (rows) whose results each instruction reads: found by renaming at dispatch
-            "producers": [sorted(set(r.deps or [])) for r in rows if states.get(r.d_idx)],
+            "producers": [sorted(set(r.copied or r.deps or [])) for r in rows if states.get(r.d_idx)],
             "branch": self._branch_statistics(),
             # an executable program: the values that each instruction (row) reads and gives
-            **self._row_values([r.d_idx for r in rows if states.get(r.d_idx)]),
+            **self._row_values([r for r in rows if states.get(r.d_idx)]),
             "repetitions": self.reps,
             "iterations_per_repetition": self.iters_rep,
             "resource_usage": {
