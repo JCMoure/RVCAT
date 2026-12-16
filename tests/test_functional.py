@@ -101,7 +101,7 @@ class InterpreterTest(unittest.TestCase):
             ([I('x = m / d', 'INT', 'ARITH', 'word', 'x', 'm', 'd')], {}, 'division by zero'),
             ([I('t = V[i]', 'MEM', 'LOAD', 'word', 't', 'i', 'V')], {'V': {'length': 2}}, 'out of the array'),
             ([I('x = f + i', 'INT', 'ARITH', 'word', 'x', 'f', 'i')], {}, 'mixes INT and FLOAT'),
-            ([I('t[0:3] = V[i:i+3]', 'VMEM', 'LOAD', 'word', 't', 'i', 'V')], {'V': {}}, 'vector'),
+            ([I('t[0:3] = V[i:i+3]', 'VMEM', 'LOAD', 'word', 't', 'i', 'V')], {'V': {'length': 2}}, 'out of the array'),
         ]
         for body, arrays, message in cases:
             p = program(body + LOOP, arrays, {'f': 1.5} if 'f' in body[0]['text'] else {},

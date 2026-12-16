@@ -722,6 +722,10 @@ class Program:
         elem = min(base + half(k + inst.ahead), (1 << d) - 1)
         return inst.addr + elem * dataSize
 
+    def compare_executions(self, program_a, program_b, N: int) -> str:
+        # The results of two executable programs with the same N (functional.compare), as JSON
+        return json.dumps(functional.compare(program_a, program_b, N))
+
     def get_cache_trace(self, programJSON, N: int, nBlocks: int, blkSize: int, max_steps: int = 4096) -> str:
         # The accesses of the program to the cache in a sequential execution, without time: the LOADs,
         # STOREs and PREFETCHes (software) in program order (call, iteration, instruction; the block

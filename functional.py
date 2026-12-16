@@ -6,8 +6,10 @@
 # instructions) and its outcome (branches). The timing model (scheduler) follows that trace instead
 # of the strides and probabilities of a non-executable program; the Cache panel uses its accesses.
 #
-# Scalar instructions, 1D and 2D arrays (2D stored by rows), indexes in elements. No vector
-# instructions yet. Two ways to write the control flow, which cannot be mixed in a program:
+# Scalar and vector instructions, 1D and 2D arrays (2D stored by rows), indexes in elements. A vector
+# register is a tuple with the values of its lanes: "x[0:7] = y[0:7] + z[0:7]" (a scalar operand is the
+# same value in all the lanes), "x[0:7] = A[i:i+7]", "x[0:3] = shuffle(y[0:3], z[0:3], [0, 4, 1, 5])",
+# "s = sum(x[0:7])", "C[i:i+7] = x[0:7] if m[0:7]". Two ways to write the control flow, which cannot be mixed in a program:
 #   - a list of instructions with labels: "go to L" (always) and "if c go to L" (c: a variable). It
 #     starts at the first instruction and ends after the last one, or with a branch to "end". A loop
 #     is a backward branch: each one counts S operations (its "stride") every time it is executed;
@@ -21,7 +23,8 @@
 #   "data": {
 #     "seed": 1,
 #     "arrays":    {"A": {"length": "N", "dims": [rows, cols], "init": {...}}},
-#     "registers": {"key": 37, "X": "N"}
+#     "registers": {"key": 37, "X": "N"},   (a vector register: one value for all the lanes, or a list)
+#     "results":   ["s", "C"]               (what another version of the program must also give: see compare)
 #   }
 #   init: {"kind": "constant", "value"} | {"kind": "list", "values"} | {"kind": "range", "start", "step"}
 #         | {"kind": "random", "min", "max"} | {"kind": "sorted", "min", "max"} | {"kind": "permutation"}
@@ -46,6 +49,10 @@ ALIGN       = 64            # the base address of each array is a multiple of th
 SIZES       = {"byte": 1, "half": 2, "word": 4, "long": 8, "single": 4, "double": 8}
 INT_FUNCS   = {"byte": 1, "half": 2, "word": 4, "long": 8}
 FLOAT_FUNCS = {"single": 4, "double": 8}
+REDUCTIONS  = ("sum", "min", "max")             # a scalar from the lanes of a vector register
+MASK_TESTS  = {"any": any, "all": all, "none": lambda lanes: not any(lanes)}
+LANES       = re.compile(r"^([A-Za-z_]\w*)\s*\[\s*(\d+)\s*:\s*(\d+)\s*\]$")     # x[0:7]
+TOLERANCE   = {4: 1e-5, 8: 1e-10}               # relative, for the FLOAT results of two versions
 
 
 class ExecError(ValueError):
@@ -95,8 +102,24 @@ def to_single(x: float) -> float:
         return math.copysign(math.inf, x)
 
 
+def lanewise(fn, where, *values):
+    # fn applied to each lane; a scalar operand is the same in all of them
+    n = {len(v) for v in values if isinstance(v, tuple)}
+    if not n:
+        return fn(*values)
+    if len(n) > 1:
+        raise ExecError(f"{where}: operands with different numbers of lanes ({', '.join(map(str, sorted(n)))})")
+    return tuple(fn(*(v[i] if isinstance(v, tuple) else v for v in values)) for i in range(n.pop()))
+
+
+def is_float(value):
+    return isinstance(value[0] if isinstance(value, tuple) else value, float)
+
+
 def fit(value, t: VType, what: str):
-    # the value written into a register or an element of type t
+    # the value written into a register or an element of type t (or each lane of a vector)
+    if isinstance(value, tuple):
+        return tuple(fit(v, t, what) for v in value)
     if t.kind == "FLOAT":
         if not isinstance(value, float):
             raise ExecError(f"{what}: an INT value written into a FLOAT ({t!r}): use a conversion, e.g. single(x)")
@@ -113,15 +136,18 @@ def fit(value, t: VType, what: str):
 # ---------------------------------------------------------------------------------------------
 # Expressions: the text of an instruction, compiled to a function of the registers
 # ---------------------------------------------------------------------------------------------
-_TERNARY = re.compile(r"^(.+?)\?(.+):(.+)$")
 _COMPARISON = re.compile(r"(==|!=|<=|>=|(?<![<>])[<>](?![<>]))")
 
 
 def _python_source(text):
     text = text.strip()
-    m = _TERNARY.match(text)
-    if m:
-        return f"({m.group(2)}) if ({m.group(1)}) else ({m.group(3)})"
+    if "?" in text:                              # c ? x : y   (the ":" of "x[0:3]" are not the one looked for)
+        cond, rest = text.split("?", 1)
+        depth = 0
+        for i, ch in enumerate(rest):
+            depth += (ch in "([") - (ch in ")]")
+            if ch == ":" and not depth:
+                return f"({rest[:i]}) if ({cond}) else ({rest[i + 1:]})"
     return text
 
 
@@ -173,8 +199,12 @@ class Compiler:
             if name in m.arrays:
                 base = m.arrays[name].base
                 return lambda regs: base      # the address of an array
+            if name in m.lanes:
+                raise ExecError(f"{where}: {name} is a vector register: write its lanes, {name}[0:{m.lanes[name] - 1}]")
             m.used_registers.add(name)
             return lambda regs: regs.get(name, 0)
+        if isinstance(n, ast.Subscript) and isinstance(n.value, ast.Name):
+            return self.lanes_of(n)
         if isinstance(n, ast.UnaryOp):
             a = self.node(n.operand)
             if isinstance(n.op, ast.USub):
@@ -183,11 +213,11 @@ class Compiler:
                     f = lambda regs: v
                     f.literal = v
                     return f
-                return lambda regs: -a(regs)
+                return lambda regs: lanewise(lambda x: -x, where, a(regs))
             if isinstance(n.op, ast.Invert):
-                return lambda regs: ~a(regs)
+                return lambda regs: lanewise(lambda x: ~x, where, a(regs))
             if isinstance(n.op, ast.Not):
-                return lambda regs: int(not a(regs))
+                return lambda regs: lanewise(lambda x: int(not x), where, a(regs))
         if isinstance(n, ast.BinOp):
             return self.binop(n)
         if isinstance(n, ast.Compare) and len(n.ops) == 1:
@@ -197,47 +227,85 @@ class Compiler:
             cmp = {ast.Eq: lambda x, y: x == y, ast.NotEq: lambda x, y: x != y, ast.Lt: lambda x, y: x < y,
                    ast.LtE: lambda x, y: x <= y, ast.Gt: lambda x, y: x > y, ast.GtE: lambda x, y: x >= y}.get(type(op))
             if cmp:
-                def f(regs):
-                    x, y = a(regs), b(regs)
+                def one(x, y):
                     _check_kinds(x, y, "comparison", where)
                     return int(cmp(x, y))
-                return f
+                return lambda regs: lanewise(one, where, a(regs), b(regs))
         if isinstance(n, ast.IfExp):
             c, a, b = self.node(n.test), self.node(n.body), self.node(n.orelse)
-            return lambda regs: a(regs) if c(regs) else b(regs)
+            a, b = self.promote(a, b)
+            return lambda regs: lanewise(lambda m_, x, y: x if m_ else y, where, c(regs), a(regs), b(regs))
         if isinstance(n, ast.BoolOp):
             parts = [self.node(v) for v in n.values]
             if isinstance(n.op, ast.And):
                 return lambda regs: int(all(p(regs) for p in parts))
             return lambda regs: int(any(p(regs) for p in parts))
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in ("shuffle", "permute"):
+            return self.shuffle(n)
         if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and len(n.args) == 1 and not n.keywords:
-            return self.call(n.func.id, self.node(n.args[0]))
+            arg = n.args[0]
+            self.reduced = arg.value.id if isinstance(arg, ast.Subscript) and isinstance(arg.value, ast.Name) else None
+            return self.call(n.func.id, self.node(arg))
         raise ExecError(f"{where}: this expression cannot be executed")
+
+    def lanes_of(self, n):
+        # x[0:7]: lanes of a vector register
+        m, where, name = self.m, self.where, n.value.id
+        if name in m.arrays:
+            raise ExecError(f"{where}: an element of an array is only read by a load, x = {name}[i]")
+        lo, hi = (getattr(x, "value", None) for x in (n.slice.lower, n.slice.upper)) if isinstance(n.slice, ast.Slice) else (None, None)
+        if not isinstance(lo, int) or not isinstance(hi, int) or hi < lo:
+            raise ExecError(f"{where}: the lanes of {name} are written as {name}[0:3]")
+        if hi >= m.lanes[name]:
+            raise ExecError(f"{where}: {name} has {m.lanes[name]} lanes, from 0 to {m.lanes[name] - 1}")
+        m.used_registers.add(name)
+        return lambda regs: regs[name][lo:hi + 1]
+
+    def shuffle(self, n):
+        # shuffle(y[0:3], z[0:3], [0, 4, 1, 5]): lanes of y (from 0) and then of z. shuffle and permute give
+        # the same values: they are different operations for the processor
+        where, name = self.where, n.func.id
+        pattern = n.args[-1] if n.args else None
+        if not isinstance(pattern, ast.List):
+            raise ExecError(f"{where}: {name} needs the lanes of the result, e.g. {name}(y[0:3], z[0:3], [0, 4, 1, 5])")
+        take = [getattr(x, "value", None) for x in pattern.elts]
+        sources = [self.node(x) for x in n.args[:-1]]
+        if not 1 <= len(sources) <= 2:
+            raise ExecError(f"{where}: {name} combines one or two vector registers")
+        def f(regs):
+            values = [x(regs) for x in sources]
+            if not all(isinstance(v, tuple) for v in values):
+                raise ExecError(f"{where}: {name} combines the lanes of vector registers")
+            lanes = [v for value in values for v in value]
+            if not all(isinstance(t, int) and 0 <= t < len(lanes) for t in take):
+                raise ExecError(f"{where}: the lanes of the sources go from 0 to {len(lanes) - 1}")
+            return tuple(lanes[t] for t in take)
+        return f
 
     def promote(self, a, b):
         # a number written in the text takes the kind of the other operand (x * 2 with x a float)
         if hasattr(a, "literal") and not hasattr(b, "literal"):
             v = a.literal
-            a = lambda regs, b=b: float(v) if isinstance(b(regs), float) else v
+            a = lambda regs, b=b: float(v) if is_float(b(regs)) else v
         elif hasattr(b, "literal") and not hasattr(a, "literal"):
             v = b.literal
-            b = lambda regs, a=a: float(v) if isinstance(a(regs), float) else v
+            b = lambda regs, a=a: float(v) if is_float(a(regs)) else v
         return a, b
 
     def binop(self, n):
         # a*b + c: computed exactly and rounded once (FMA)
         if isinstance(n.op, ast.Add) and any(isinstance(x, ast.BinOp) and isinstance(x.op, ast.Mult) for x in (n.left, n.right)):
             prod, other = (n.left, n.right) if isinstance(n.left, ast.BinOp) and isinstance(n.left.op, ast.Mult) else (n.right, n.left)
-            p1, p2, c = self.node(prod.left), self.node(prod.right), self.node(other)
-            mul = self.binop_fn(ast.Mult(), p1, p2, "*")
-            def fma(regs):
-                x, y, z = p1(regs), p2(regs), c(regs)
-                if isinstance(x, float) and isinstance(y, float) and isinstance(z, float):
-                    if all(math.isfinite(v) for v in (x, y, z)):
-                        return float(Fraction(x) * Fraction(y) + Fraction(z))
-                    return x * y + z
-                return self.binop_fn(ast.Add(), lambda r: mul(r), lambda r: z, "+")(regs)
-            return fma
+            p1, p2 = self.promote(self.node(prod.left), self.node(prod.right))
+            c = self.promote(self.node(other), p1)[0]
+            where = self.where
+            def one(x, y, z):
+                _check_kinds(x, y, "*", where)
+                _check_kinds(x, z, "+", where)
+                if isinstance(x, float) and all(math.isfinite(v) for v in (x, y, z)):
+                    return float(Fraction(x) * Fraction(y) + Fraction(z))
+                return x * y + z
+            return lambda regs: lanewise(one, where, p1(regs), p2(regs), c(regs))
         a, b = self.promote(self.node(n.left), self.node(n.right))
         sym = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*", ast.Div: "/", ast.Mod: "%", ast.LShift: "<<",
                ast.RShift: ">>", ast.BitAnd: "&", ast.BitOr: "|", ast.BitXor: "^", ast.FloorDiv: "/"}.get(type(n.op))
@@ -247,8 +315,7 @@ class Compiler:
 
     def binop_fn(self, op, a, b, sym):
         where = self.where
-        def f(regs):
-            x, y = a(regs), b(regs)
+        def one(x, y):
             _check_kinds(x, y, sym, where)
             if isinstance(x, float):
                 if sym == "+": return x + y
@@ -270,33 +337,45 @@ class Compiler:
             if sym == "&": return x & y
             if sym == "|": return x | y
             return x ^ y
-        return f
+        return lambda regs: lanewise(one, where, a(regs), b(regs))
 
     def call(self, name, a):
         where = self.where
-        if name in FLOAT_FUNCS:
-            single = FLOAT_FUNCS[name] == 4
-            def f(regs):
-                v = float(a(regs))
-                return to_single(v) if single else v
-            return f
-        if name in INT_FUNCS:
+        if name in REDUCTIONS or name in MASK_TESTS:
             def f(regs):
                 v = a(regs)
+                if not isinstance(v, tuple):
+                    raise ExecError(f"{where}: {name} needs the lanes of a vector register, e.g. {name}(x[0:3])")
+                if name in MASK_TESTS:
+                    return int(MASK_TESTS[name](v))
+                # two by two, as the processors do: (0+1) + (2+3). Each sum is rounded to the type of the register
+                t = self.m.types.get(self.reduced)
+                while len(v) > 1:
+                    v = [pair[0] if len(pair) == 1 else
+                         {"sum": lambda x, y: fit(x + y, t, where) if t else x + y, "min": min, "max": max}[name](*pair)
+                         for pair in (v[k:k + 2] for k in range(0, len(v), 2))]
+                return v[0]
+            return f
+        if name in FLOAT_FUNCS:
+            single = FLOAT_FUNCS[name] == 4
+            def one(x):
+                v = float(x)
+                return to_single(v) if single else v
+        elif name in INT_FUNCS:
+            def one(v):
                 if isinstance(v, float):
                     if not math.isfinite(v):
                         raise ExecError(f"{where}: the conversion of {v} to an integer is not possible")
                     v = int(v)                # truncation toward zero, as in C
                 return v
-            return f
-        if name == "sqrt":
-            def f(regs):
-                v = a(regs)
+        elif name == "sqrt":
+            def one(v):
                 if not isinstance(v, float):
                     raise ExecError(f"{where}: sqrt needs a FLOAT value")
                 return math.sqrt(v) if v >= 0 else math.nan
-            return f
-        raise ExecError(f"{where}: the function '{name}' is not known")
+        else:
+            raise ExecError(f"{where}: the function '{name}' is not known")
+        return lambda regs: lanewise(one, where, a(regs))
 
 
 # ---------------------------------------------------------------------------------------------
@@ -350,6 +429,7 @@ class Machine:
         self.used_registers = set()
         self.arrays = {}
         self._make_arrays(data.get("arrays") or {})
+        self._find_lanes()
         self.types = self._register_types()
         self.regs = {}
         self._init_registers(data.get("registers") or {})
@@ -366,7 +446,8 @@ class Machine:
         for name in self.used_registers | set(self.types):     # registers start at 0 (of their type)
             if name not in self.regs:
                 t = self.types.get(name)
-                self.regs[name] = 0.0 if t is not None and t.kind == "FLOAT" else 0
+                zero = 0.0 if t is not None and t.kind == "FLOAT" else 0
+                self.regs[name] = (zero,) * self.lanes[name] if name in self.lanes else zero
         self.regs0   = dict(self.regs)                                     # the state before the execution
         self.memory0 = {a.name: list(a.values) for a in self.arrays.values()}
         if self.old_style and self.code[-1][0] != "loop":
@@ -375,6 +456,19 @@ class Machine:
             if name in self.used_registers or name in self.types or name in self.arrays:
                 raise ExecError(f"The label {name} has the name of a variable or an array")
         self._find_loops()
+
+    def _find_lanes(self):
+        # the vector registers: {name: lanes}, from the lanes named in the texts ("x[0:7]") and the declarations
+        self.lanes = {}
+        for ins in self.instrs:
+            for name, hi in re.findall(r"([A-Za-z_]\w*)\s*\[\s*\d+\s*:\s*(\d+)\s*\]", ins.get("text") or ""):
+                if name not in self.arrays:
+                    self.lanes[name] = max(self.lanes.get(name, 0), int(hi) + 1)
+        for name in self.lanes:
+            try:
+                self.lanes[name] = max(self.lanes[name], int(self.decl.get(name, {}).get("lanes") or 0))
+            except (TypeError, ValueError):
+                pass
 
     # ---- control flow ----
     def _read_labels(self):
@@ -546,7 +640,7 @@ class Machine:
                     size = size or ins.get("size")
             type_ = "INT"
             for ins in self.instrs:
-                if ins.get("type") == "MEM" and ins.get("source2") == name and ins.get("oper") == "LOAD":
+                if ins.get("type") in ("MEM", "VMEM") and ins.get("source2") == name and ins.get("oper") == "LOAD":
                     dest = self.decl.get(ins.get("destin"), {})
                     if dest.get("type"):
                         type_ = dest["type"]
@@ -639,20 +733,20 @@ class Machine:
         for ins in self.instrs:          # the other ones, from the instructions that write them
             dest = ins.get("destin")
             if dest and dest not in types:
-                if ins.get("type") == "MEM":
+                if ins.get("type") in ("MEM", "VMEM"):
                     acc = _split_index(ins.get("text", "").split("=", 1)[-1].strip())
                     if acc and acc[0] in self.arrays:
                         types[dest] = self.arrays[acc[0]].type
                         continue
                 size = ins.get("size")
                 rhs = _split_assign(ins.get("text", ""))[1]
-                if ins.get("oper") == "CMP" or _COMPARISON.search(rhs):
+                if ins.get("oper") == "CMP" or _COMPARISON.search(rhs) or re.match(r"\s*(any|all|none)\s*\(", rhs):
                     types[dest] = vtype("INT", "word")       # a condition: 1 or 0
                     continue
-                if ins.get("type") == "FLOAT":
+                if ins.get("type") in ("FLOAT", "VFLOAT"):
                     size = "double" if size in ("double", "long") else "single"
                     types[dest] = vtype("FLOAT", size)
-                elif ins.get("type") == "INT":
+                elif ins.get("type") in ("INT", "VINT"):
                     types[dest] = vtype("INT", size)
         return types
 
@@ -662,6 +756,13 @@ class Machine:
             if t is None:
                 t = vtype("FLOAT" if isinstance(v, float) else "INT", "word")
                 self.types[name] = t
+            if name in self.lanes:
+                lanes = v if isinstance(v, list) else [v] * self.lanes[name]
+                if len(lanes) != self.lanes[name]:
+                    raise ExecError(f"Register {name}: it has {self.lanes[name]} lanes, and {len(lanes)} values")
+                lanes = [self._number(x, f"Register {name}") for x in lanes]
+                self.regs[name] = fit(tuple(float(x) if t.kind == "FLOAT" else int(x) for x in lanes), t, f"Register {name}")
+                continue
             val = self._number(v, f"Register {name}")
             if t.kind == "FLOAT":
                 val = float(val)
@@ -676,8 +777,6 @@ class Machine:
     def _compile(self, i, d):
         text = (d.get("text") or "").strip()
         where = f"Instruction {i} ({text})"
-        if "[" in text and re.search(r"\[\s*\d+\s*:\s*\d+\s*\]", text):
-            raise ExecError(f"{where}: vector instructions cannot be executed yet (a later phase)")
         c = Compiler(self, where)
         m = re.match(r"^if\s+(.+?)\s+go\s+back$", text)
         if m:
@@ -701,25 +800,41 @@ class Machine:
             acc = _split_index(m.group(1))
             if not acc or acc[0] not in self.arrays:
                 raise ExecError(f"{where}: prefetch of an array without data")
-            return ("prefetch", self.arrays[acc[0]], [c.compile(x) for x in acc[1]], where)
+            return ("prefetch", self.arrays[acc[0]], [c.compile(x.split(":")[0]) for x in acc[1]], where)
         if "=" not in text or re.match(r"^[^=]*[<>!]=", text.split("=", 1)[0] + "="):
             raise ExecError(f"{where}: this instruction cannot be executed (no assignment)")
         left, right = [s.strip() for s in _split_assign(text)]
-        acc = _split_index(left)
-        if acc:                                          # a store
+        acc, reg = _split_index(left), LANES.match(left)
+        if acc and not (reg and acc[0] in self.lanes):   # a store
             if acc[0] not in self.arrays:
                 raise ExecError(f"{where}: the array {acc[0]} has no data")
-            return ("store", self.arrays[acc[0]], [c.compile(x) for x in acc[1]], c.compile(right), where)
-        if not re.match(r"^[A-Za-z_]\w*$", left):
+            mask = None
+            m = re.match(r"^(.+?)\s+if\s+(.+)$", right)
+            if m:                                         # masked: only the lanes where the mask is true
+                right, mask = m.group(1), c.compile(m.group(2))
+            return ("store", self.arrays[acc[0]], self._index(c, acc[1]), c.compile(right), mask, where)
+        lanes = None
+        if reg:
+            left, lanes = reg.group(1), (int(reg.group(2)), int(reg.group(3)))
+        if not NAME.match(left):
             raise ExecError(f"{where}: the destination '{left}' is not understood")
+        if left in self.lanes and lanes is None:
+            raise ExecError(f"{where}: {left} is a vector register: write its lanes, {left}[0:{self.lanes[left] - 1}]")
         if left not in self.types:
             self.types[left] = vtype(d.get("type", "INT"), d.get("size"))
+        if lanes and lanes[0] > 0:
+            self.used_registers.add(left)                 # (it keeps the lower lanes)
         acc = _split_index(right)
         if acc and acc[0] in self.arrays:                # a load
-            return ("load", left, self.arrays[acc[0]], [c.compile(x) for x in acc[1]], where)
-        if acc:
+            return ("load", left, self.arrays[acc[0]], self._index(c, acc[1]), lanes, where)
+        if acc and acc[0] not in self.lanes:
             raise ExecError(f"{where}: the array {acc[0]} has no data")
-        return ("op", left, c.compile(right), where)
+        return ("op", left, c.compile(right), lanes, where)
+
+    def _index(self, c, texts):
+        # the indexes of an access: [function...], and the one of its last element ("A[i:i+3]"), or None
+        first, last = texts[-1].split(":") if ":" in texts[-1] else (texts[-1], None)
+        return [c.compile(x) for x in (*texts[:-1], first)], None if last is None else c.compile(last)
 
     def address(self, arr, idx_fns, where, check=True):
         idx = [f(self.regs) for f in idx_fns]
@@ -740,6 +855,35 @@ class Machine:
                 raise ExecError(f"{where}: the index of {arr.name} is not an integer")
         return e, arr.base + e * arr.type.size
 
+    def elements(self, arr, index, where):
+        # (first element, its address, number of elements or None: a scalar access)
+        fns, last = index
+        e, addr = self.address(arr, fns, where)
+        if last is None:
+            return e, addr, None
+        end, _ = self.address(arr, [*fns[:-1], last], where)
+        if end < e:
+            raise ExecError(f"{where}: the elements of {arr.name} go from the lower to the higher one")
+        return e, addr, end - e + 1
+
+    def _write(self, dest, value, lanes, where):
+        # a register; "x[0:3] = ..." leaves the lanes above at 0, and "x[4:7] = ..." keeps the other ones
+        v = fit(value, self.types[dest], where)
+        if lanes is None:
+            if isinstance(v, tuple):
+                raise ExecError(f"{where}: {len(v)} lanes written into {dest}, which is not a vector register")
+        else:
+            lo, hi = lanes
+            n, old = hi - lo + 1, self.regs[dest]
+            if not isinstance(v, tuple):
+                v = (v,) * n                               # the same value in all the lanes
+            if len(v) != n:
+                raise ExecError(f"{where}: {len(v)} lanes written into {n}")
+            zero = 0.0 if self.types[dest].kind == "FLOAT" else 0
+            v = (old[:lo] if lo else ()) + v + (old[hi + 1:] if lo else (zero,) * (self.lanes[dest] - n))
+        self.regs[dest] = v
+        return v
+
     # ---- execution ----
     def run(self, max_steps=MAX_STEPS):
         # trace: [(s, k, addr, taken)] of the correct path; addr -1 (no memory), taken None (no branch)
@@ -747,7 +891,7 @@ class Machine:
         values = []                        # the value written by each executed instruction (or None)
         branches = {}                      # s -> [executed, taken]     (conditional branches)
         jumps = {}                         # s -> executed              (unconditional ones)
-        regs, types, code, n = self.regs, self.types, self.code, len(self.code)
+        regs, code, n = self.regs, self.code, len(self.code)
         k = s = 0
         # k: the iteration of the loop; in a program with labels, the backward branches taken before
         # (with the static index, it identifies each executed instruction)
@@ -760,23 +904,31 @@ class Machine:
             where = op[-1]
             try:
                 if kind == "op":
-                    _, dest, fn, _ = op
-                    v = fit(fn(regs), types[dest], where)
-                    regs[dest] = v
+                    _, dest, fn, lanes, _ = op
+                    v = self._write(dest, fn(regs), lanes, where)
                     trace.append((s, k, -1, None)); values.append(v)
                     s += 1
                 elif kind == "load":
-                    _, dest, arr, idx, _ = op
-                    e, addr = self.address(arr, idx, where)
-                    v = fit(arr.values[e], types[dest], where)
-                    regs[dest] = v
+                    _, dest, arr, idx, lanes, _ = op
+                    e, addr, n_ = self.elements(arr, idx, where)
+                    v = self._write(dest, arr.values[e] if n_ is None else tuple(arr.values[e:e + n_]), lanes, where)
                     trace.append((s, k, addr, None)); values.append(v)
                     s += 1
                 elif kind == "store":
-                    _, arr, idx, fn, _ = op
-                    e, addr = self.address(arr, idx, where)
+                    _, arr, idx, fn, mask, _ = op
+                    e, addr, n_ = self.elements(arr, idx, where)
                     v = fit(fn(regs), arr.type, where)
-                    arr.values[e] = v
+                    if n_ is None:
+                        if isinstance(v, tuple):
+                            raise ExecError(f"{where}: {len(v)} lanes written into one element")
+                        arr.values[e] = v
+                    else:
+                        v = v if isinstance(v, tuple) else (v,) * n_
+                        on = (1,) * n_ if mask is None else mask(regs)
+                        if len(v) != n_ or not isinstance(on, tuple) or len(on) != n_:
+                            raise ExecError(f"{where}: different numbers of lanes and elements")
+                        v = tuple(x if m_ else None for x, m_ in zip(v, on))     # (None: not written)
+                        arr.values[e:e + n_] = [old if x is None else x for x, old in zip(v, arr.values[e:e + n_])]
                     trace.append((s, k, addr, None)); values.append(v)
                     s += 1
                 elif kind == "prefetch":
@@ -842,6 +994,7 @@ class Machine:
     def steps(self, n=None):
         # What each of the first n executed instructions reads and gives, in program order:
         #   {"r": [[register, value]...], "w": [register, value], "e": "A[3]", "v": value stored, "t": taken}
+        # (the value of a vector: the list of its lanes; null: not written by a masked store; "e": "A[8:15]")
         # (w: not for stores, branches and prefetches; e: the element of a memory access)
         regs = dict(self.regs0)
         for (s, k, addr, taken), value in zip(self.trace[:n], self.values):
@@ -850,7 +1003,10 @@ class Machine:
             if addr >= 0 or op[0] == "prefetch":
                 arr = op[2] if op[0] == "load" else op[1]
                 e = (addr - arr.base) // arr.type.size
-                out["e"] = f"{arr.name}[{e}]" if len(arr.dims) == 1 else f"{arr.name}[{e // arr.dims[1]}][{e % arr.dims[1]}]"
+                last = op[0] != "prefetch" and op[3 if op[0] == "load" else 2][1]
+                n_ = (op[4][1] - op[4][0] + 1 if op[0] == "load" else len(value)) if last else 1
+                row, e = ("", e) if len(arr.dims) == 1 else (f"[{e // arr.dims[1]}]", e % arr.dims[1])
+                out["e"] = f"{arr.name}{row}[{e}:{e + n_ - 1}]" if n_ > 1 else f"{arr.name}{row}[{e}]"
             if op[0] in ("op", "load"):
                 regs[op[1]] = value
                 out["w"] = [op[1], js(value)]
@@ -879,15 +1035,21 @@ class Machine:
 
 
 def js(v):
-    # a value for JSON (NaN and the infinities are not valid JSON: they are given as texts)
+    # a value for JSON (NaN and the infinities are not valid JSON: they are given as texts; a vector: a list)
+    if isinstance(v, tuple):
+        return [js(x) for x in v]
     return v if not isinstance(v, float) or math.isfinite(v) else ("NaN" if v != v else ("inf" if v > 0 else "-inf"))
 
 
 def _sources_of(text):
     # the part of a text that reads registers: for a store, its value first and then its index
+    # (a vector register that is written is also read when its lower lanes are kept: "x[4:7] = ...")
     left, right = _split_assign(text)
     if not right:
         return text
+    lanes = LANES.match(left.strip())
+    if lanes and lanes.group(2) == "0":
+        return right
     return right + " " + left if "[" in left else right
 
 
@@ -914,3 +1076,71 @@ def _split_assign(text):
 
 def execute(program_json, N, max_steps=MAX_STEPS):
     return Machine(program_json, N).run(max_steps)
+
+
+# ---------------------------------------------------------------------------------------------
+# Two versions of a program: do they give the same results?
+# ---------------------------------------------------------------------------------------------
+def _compare_values(a, b, size):
+    # ("equal" | "close" | "different", relative difference): "close", a FLOAT with another rounding
+    if a == b or (a != a and b != b):
+        return "equal", 0.0
+    if isinstance(a, float) or isinstance(b, float):
+        if math.isfinite(a) and math.isfinite(b):
+            rel = abs(a - b) / max(abs(a), abs(b))
+            return ("close" if rel <= TOLERANCE[size] else "different"), rel
+        return "different", math.inf
+    return "different", math.inf
+
+
+def compare(json_a, json_b, N):
+    # The final values of two programs, with the same N. What is compared: the registers and arrays of
+    # "results" (data) of any of them; without it, the arrays that they write.
+    #   {"results": [{"name", "kind": array|register, "type", "elements", "result": equal|close|different|missing,
+    #                 "differ": elements that are not equal, "max_rel", "at": index, "a", "b": the first different values, or
+    #                 the one of a register}],
+    #    "result": the worst one (null: nothing to compare), "inputs": [arrays with other initial values],
+    #    "tolerance", "a", "b": {"instructions", "operations"}}; or {"error", "program": "a"|"b"}
+    machines = {}
+    for which, program in (("a", json_a), ("b", json_b)):
+        try:
+            machines[which] = execute(program, N)
+        except ExecError as e:
+            return {"error": str(e), "program": which}
+    a, b = machines["a"], machines["b"]
+    names = []
+    for program in (json_a, json_b):
+        names += [n for n in (program.get("data") or {}).get("results") or [] if n not in names]
+    if not names:
+        names = list(dict.fromkeys(op[1].name for m in (a, b) for op in m.code if op[0] == "store"))
+    out, order = [], ["equal", "close", "different", "missing"]
+    for name in names:
+        va, vb, kind, t = _final(a, name), _final(b, name), "array" if name in a.arrays or name in b.arrays else "register", None
+        t = (a.arrays.get(name) or b.arrays.get(name)).type if kind == "array" else a.types.get(name) or b.types.get(name)
+        item = {"name": name, "kind": kind, "type": repr(t) if t else "", "result": "missing"}
+        if va is not None and vb is not None and len(va) == len(vb):
+            each = [_compare_values(x, y, t.size if t and t.kind == "FLOAT" else 8) for x, y in zip(va, vb)]
+            worst = max((r for r, _ in each), key=order.index)
+            at = next((i for i, (r, _) in enumerate(each) if r == worst and r != "equal"), None)
+            rel = max(r for _, r in each)
+            item.update(result=worst, elements=len(va), differ=sum(r != "equal" for r, _ in each),
+                        max_rel=rel if math.isfinite(rel) else None)
+            if at is None and len(va) == 1:
+                at = 0                                    # (a register: its value, also when it is the same)
+            if at is not None:
+                item.update(at=at, a=js(va[at]), b=js(vb[at]))
+        out.append(item)
+    return {"results": out, "result": max((x["result"] for x in out), key=order.index) if out else None,
+            "inputs": [n for n in a.memory0 if n in b.memory0 and a.memory0[n] != b.memory0[n]],
+            "tolerance": {"single": TOLERANCE[4], "double": TOLERANCE[8]}, "N": int(N),
+            **{w: {"instructions": len(m.trace), "operations": m.operations} for w, m in machines.items()}}
+
+
+def _final(m, name):
+    # the final values of an array or a register, as a list (None: the program does not have it)
+    if name in m.arrays:
+        return m.arrays[name].values
+    if name in m.used_registers or any(op[0] in ("op", "load") and op[1] == name for op in m.code):
+        v = m.regs.get(name)
+        return None if v is None else list(v) if isinstance(v, tuple) else [v]
+    return None
