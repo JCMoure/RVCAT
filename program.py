@@ -5,6 +5,7 @@ from . import functional
 global _program
 
 MAX_SEARCH_DEPTH = 24   # binary search: at most 2^24 elements (the iterations after the last one probe the key)
+MAX_CYCLIC_PATHS = 2000 # cyclic dependence chains listed in a loop
 
 def _fraction(value, default):
     # number in [0, 1], or default when missing or invalid
@@ -964,47 +965,34 @@ class Program:
         # return list of cyclic dependence paths: [[3, 3], [2, 0, 2]],
         # numbers are instr-IDs: same ID appears at begin & end
 
-        start_instrs = []
-
-        for inst_id in range(self.n):
-            some_prev_dependence = False
-            for dep in self.inst_dependence_list[inst_id]:
-                if (dep[0] >= 0) and (dep[0] < inst_id):
-                    some_prev_dependence = True
-            if not some_prev_dependence:
-                start_instrs.append(inst_id)
+        # (each cycle starts and ends at its smallest ID, so it is found once)
 
         # dependency graph in reverse order: from producer to consumer
-        dependency_graph = {i:[] for i in range(self.n)}
+        consumers = {i: [] for i in range(self.n)}
         for inst_id in range(self.n):
             for dep in self.inst_dependence_list[inst_id]:
-                if (dep[0] >= 0):
-                    dependency_graph[dep[0]].append(inst_id)
-
-        cyc_paths = []
-        paths     = [ [i]  for i in start_instrs]
-        visited   = { i:[] for i in range(self.n)}
-
-        while paths:
-            path = paths.pop()
-            last = path[-1]
-            for dep_id in dependency_graph[last]:
-                if dep_id not in visited[last]:
-                    paths.append(path+[dep_id])
-                    visited[last].append(dep_id)
-                else:
-                    if len(set(path)) != len(path):  # some inst_id appears twice
-                        path = path[path.index(last):]
-                        if path not in cyc_paths:
-                            cyc_paths.append(path)
+                if dep[0] >= 0 and inst_id not in consumers[dep[0]]:
+                    consumers[dep[0]].append(inst_id)
 
         self.cyclic_paths = []
-        for path in cyc_paths:
-            path = path[:-1]                 # remove last element (repeated as the first one)
-            min_val   = min(path)            # find minimum value
-            min_index = path.index(min_val)  # find position of minimum value
-            path = path[min_index:]+path[:min_index+1]
-            self.cyclic_paths.append(path)
+        for start in range(self.n):
+            # the instructions from which the start can be reached, without going below it
+            reaching, pending = {start}, [start]
+            while pending:
+                last = pending.pop()
+                for i in range(start, self.n):
+                    if last in consumers[i] and i not in reaching:
+                        reaching.add(i)
+                        pending.append(i)
+
+            paths = [[start]]
+            while paths and len(self.cyclic_paths) < MAX_CYCLIC_PATHS:
+                path = paths.pop()
+                for inst_id in reversed(consumers[path[-1]]):
+                    if inst_id == start:
+                        self.cyclic_paths.append(path + [start])
+                    elif inst_id in reaching and inst_id not in path:
+                        paths.append(path + [inst_id])
 
     def get_critical_latencies (self):
         max_latency    = 0   # maximum latency per iteration

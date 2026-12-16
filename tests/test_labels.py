@@ -319,6 +319,23 @@ class StaticAnalysisTest(unittest.TestCase):
         self.assertAlmostEqual(a['LatencyTime'], 4)
         self.assertEqual({b['variable'] for b in a['Latency-Bounds'] if b['bottleneck']}, {'p'})
 
+    def test_a_chain_found_through_several_ways(self):
+        # b has three chains (b, b -> e -> b, and b -> e -> t -> lt -> b): the longest one is the bound
+        search = '''
+            b = 0
+      Loop: h = n >> 1
+            e = b + h
+            t = A[e]
+            lt = t < key
+            b = lt ? e : b
+            n = n - h
+            c = n > 1
+            if c go to Loop
+        '''
+        a = self.analyze(program(search, {'A': values(list(range(256)))}, {'n': 256, 'key': 100}), 8)
+        self.assertEqual(self.chains(a)[('b', (2, 3, 4, 5))], 7)
+        self.assertEqual(a['LatencyTime'], 7)
+
     def test_exits_and_errors(self):
         a = self.analyze(program(FIND, {'A': values(list(range(100)))}, {'key': 30}), 100)
         self.assertEqual([round(w) for w in a['ExecProbability']], [0] + [1] * 7)
