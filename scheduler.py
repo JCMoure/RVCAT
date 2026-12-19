@@ -1524,8 +1524,16 @@ class Scheduler:
             else:
                 paths.append(self.exec.advance_path(count, before, r.s_idx))
                 before, wrong = r.s_idx, None
+        # initial: the registers and the arrays before the execution (the panel State of the web follows
+        # them step by step; the values of an array with at most 1024 elements)
+        js = functional.js
+        initial = {"registers": {v: js(x) for v, x in sorted(self.exec.regs0.items())},
+                   "arrays": [{"name": a.name, "type": repr(a.type), "dims": a.dims,
+                               **({"values": [js(v) for v in self.exec.memory0[a.name]]}
+                                  if len(self.exec.memory0[a.name]) <= 1024 else {})}
+                              for a in self.exec.arrays.values()]}
         return {"paths": paths, "values": [r.step if r.wrong else steps[r.step] for r in rows], "value_types": self.exec.register_types(),
-                "array_types": {a.name: repr(a.type) for a in self.exec.arrays.values()}}
+                "array_types": {a.name: repr(a.type) for a in self.exec.arrays.values()}, "initial": initial}
 
     def _timeline_dynamic(self, ports, nret):
         # the timeline simulates the iterations of the program (N/S; with repetitions or a block after

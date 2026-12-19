@@ -236,6 +236,8 @@ class SimulationTest(unittest.TestCase):
             self.assertEqual('t' in v, row[1] in (3, 7))
             self.assertEqual('v' in v, row[1] == 4)
         self.assertEqual(t['value_types']['a'], 'single')
+        self.assertEqual(t['initial']['registers']['X'], 20)                  # the state before the execution
+        self.assertEqual(t['initial']['arrays'][0]['values'][0], t['values'][0]['w'][1])
         c = json.loads(_program.get_cache_trace(f1('random'), 20, 4, 32))
         first, store = c['steps'][0], next(s for s in c['steps'] if s['oper'] == 'STORE')
         self.assertEqual(first['value'], c['arrays'][0]['values'][0])
